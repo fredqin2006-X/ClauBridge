@@ -8,12 +8,12 @@ from PySide6.QtCore import (Qt, QTimer, QSize, QRectF, QLockFile, QPropertyAnima
     QAbstractAnimation, Signal)
 from PySide6.QtGui import (QColor, QFont, QIcon, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap)
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
-from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QDialog, QFileDialog, QFormLayout,
+from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QDialog, QFileDialog,
     QFrame, QGraphicsOpacityEffect, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMainWindow, QMenu,
     QMessageBox, QProgressBar, QPushButton, QSizePolicy, QSpinBox, QStackedWidget, QSystemTrayIcon,
     QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget, QToolTip)
 
-from engine import ADDRESS, Engine, PROFILE
+from engine import ADDRESS, Engine
 from store import APP, DATA, Store, midnight, quota
 from controls import GREEN, MUTED, RED, HERE, ICONS, icon, label, button, row, box, rule, stylesheet
 from management import Management
@@ -191,7 +191,8 @@ class Window(QMainWindow):
         super().__init__()
         self.store = store
         self.engine = Engine(store)
-        self.profile = store.profile() or PROFILE.copy()
+        self.profile = store.profile() or {}
+        self.snapshot_path = store.snapshot_path()
         self.setWindowTitle(APP)
         self.setWindowIcon(logo())
         self.resize(1060, 734)
@@ -268,24 +269,13 @@ class Window(QMainWindow):
         self.timer.timeout.connect(self.tick)
         self.timer.start(1500)
         self.engine.start()
-        # Always land on the server connection page first. Keep the saved login,
-        # optionally connect automatically, and never offer in-app server switching.
         self.select(4)
-        if self.profile.get('auto_login') and (self.profile.get('password') or self.profile.get('key')):
-            QTimer.singleShot(450, self.auto_connect)
-
-    def auto_connect(self):
-        if self.running() or not (self.profile.get('password') or self.profile.get('key')):
-            return
-        self.engine.start()
-        self.select(0)
 
     def home(self, layout):
-        self.upstream = label('', 'value')
         strip, top = card(gap=8, margin=16)
         row(top, label('本机地址', 'sub'), label(ADDRESS, 'mono'),
             button('', 'copy', lambda: self.copy(ADDRESS), 'icon', '复制网关地址'), None,
-            label('上游', 'small'), self.upstream)
+            label('上游', 'small'), label('Claude Code', 'value'))
         layout.addWidget(strip)
         body = box(vertical=False, gap=16)
         server_frame, server = card(gap=9, margin=16)
@@ -403,32 +393,10 @@ class Window(QMainWindow):
     def settings(self, layout):
         self.target = label('', 'value')
         current, top = card(gap=8, margin=16)
-        row(top, label('当前服务器', 'section'), None, self.target)
+        row(top, label('当前 VPS', 'section'), None, self.target)
+        row(top, button('部署模式', 'list-checks', lambda: self.select(5), 'main'),
+            button('维护模式', 'wrench', lambda: self.select(6)), None)
         layout.addWidget(current)
-        form_frame, body = card(gap=13, margin=18)
-        body.addWidget(label('登录信息', 'section'))
-        nas = self.store.profile('nas') or PROFILE
-        form = QFormLayout()
-        form.setHorizontalSpacing(24)
-        form.setVerticalSpacing(13)
-        self.hostname = QLineEdit(nas['host'])
-        self.username = QLineEdit(nas['user'])
-        self.port = QSpinBox()
-        self.port.setRange(1, 65535)
-        self.port.setValue(nas['port'])
-        self.password = QLineEdit()
-        self.password.setEchoMode(QLineEdit.Password)
-        self.password.setPlaceholderText('留空保留当前密码' if nas.get('password') else 'SSH 密码')
-        for title, widget in [('服务器地址', self.hostname), ('SSH 端口', self.port),
-                              ('用户名', self.username), ('密码', self.password)]:
-            widget.setMaximumWidth(560)
-            form.addRow(title, widget)
-        body.addLayout(form)
-        self.auto_login = QCheckBox('启动时自动连接（记住登录信息）')
-        self.auto_login.setChecked(bool(nas.get('auto_login')))
-        body.addWidget(self.auto_login)
-        row(body, button('保存并连接', 'plug', self.configure, 'main'), None)
-        layout.addWidget(form_frame)
         windows, body = card(gap=9, margin=16)
         body.addWidget(label('Windows', 'section'))
         self.auto = QCheckBox('登录 Windows 时启动并收入托盘')
@@ -444,29 +412,16 @@ class Window(QMainWindow):
             pass
         self.auto.toggled.connect(self.autorun)
         body.addWidget(self.auto)
-        self.login_note = label('登录信息由 Windows DPAPI 加密保存在本机。服务器在启动时确定；'
-                                '网关运行期间不能更换，请先停止网关再修改。', 'small', True)
-        body.addWidget(self.login_note)
         layout.addWidget(windows)
         layout.addStretch()
-
-    def configure(self):
-        nas = self.store.profile('nas') or PROFILE
-        profile = dict(nas, host=self.hostname.text().strip(), port=self.port.value(),
-                       user=self.username.text().strip(), password=self.password.text() or nas['password'],
-                       auto_login=self.auto_login.isChecked())
-        changed = any(profile[k] != nas[k] for k in ('host', 'port', 'user'))
-        if not all(profile[k] for k in ('host', 'user', 'password')) or (changed and not self.password.text()):
-            return self.message('请填写地址、用户名和密码。变更主机或用户时需重新输入密码。')
-        self.set_target(profile)
 
     def set_target(self, profile):
         if self.engine.active:
             return self.message('仍有请求正在处理，请在请求完成后保存。')
+        if self.snapshot_path:
+            profile = dict(profile, snapshot=self.snapshot_path)
         self.store.save(profile)
         self.profile = profile
-        self.password.clear()
-        self.password.setPlaceholderText('留空保留当前密码')
         self.engine.halt()
         self.reconnect()
         self.select(0)
@@ -501,8 +456,8 @@ class Window(QMainWindow):
         if path:
             if not self.local_quota(path):
                 return self.message('没有可读取的 Safe Code 额度数据')
-            self.profile['snapshot'] = path
-            self.store.save(self.profile)
+            self.store.save_snapshot(path)
+            self.snapshot_path = path
             self.tick()
 
     @staticmethod
@@ -592,10 +547,10 @@ class Window(QMainWindow):
             obj.setCellWidget(i, 5, actions)
 
     def update_usage(self):
-        local = self.local_quota(self.profile.get('snapshot'))
+        local = self.local_quota(self.snapshot_path)
         windows = local or self.engine.stats.get('quota', {})
         if windows:
-            self.source.setText(('本地文件' if local else 'NAS 快照') + '  ·  '
+            self.source.setText(('本地文件' if local else 'VPS 快照') + '  ·  '
                                 + when(next(iter(windows.values()))[2], '%Y-%m-%d %H:%M:%S'))
         else:
             self.source.setText('暂无 Claude 订阅额度快照。')
@@ -634,14 +589,9 @@ class Window(QMainWindow):
         if page >= 5:
             self.ops.tick()
             return
-        vps = self.profile.get('kind') == 'vps'
-        self.upstream.setText('Claude Code' if vps else 'DeepSeek')
-        name = self.profile['host']
+        name = self.profile.get('host', '未接入 VPS')
         self.target.setText(self.target.fontMetrics().elidedText(name, Qt.ElideMiddle, 286))
         self.target.setToolTip(name)
-        locked = self.running()
-        for widget in (self.hostname, self.username, self.port, self.password, self.auto_login):
-            widget.setEnabled(not locked)
         running = self.running()
         text = '停止网关' if running else '启动网关'
         self.tray_action.setText(text)
@@ -682,7 +632,7 @@ class Window(QMainWindow):
                 cell(obj, i, j, v, (GREEN if code == 200 else RED) if j == 2 else None)
 
     def update_server(self, stats):
-        address = f"{self.profile['host']}:{self.profile['port']}"
+        address = f"{self.profile['host']}:{self.profile['port']}" if self.profile else '未接入 VPS'
         self.host.setText(self.host.fontMetrics().elidedText(address, Qt.ElideMiddle, 260))
         self.host.setToolTip(address)
         if not stats:
@@ -744,11 +694,11 @@ class Window(QMainWindow):
             return self.message('仍有请求正在处理，请在请求完成后停止。')
         if self.running():
             self.engine.halt()
-        elif self.profile.get('password') or self.profile.get('key'):
+        elif self.profile:
             self.engine.start()
         else:
             self.restore()
-            self.select(4)
+            self.select(5)
         self.tick()
 
     def restore(self):
@@ -786,7 +736,7 @@ def self_check(app):
     from PySide6.QtCore import QEventLoop
     from management import STEPS
     with tempfile.TemporaryDirectory() as folder:
-        window = Window(Store(Path(folder), None))
+        window = Window(Store(Path(folder)))
         window.setAttribute(Qt.WA_DontShowOnScreen)
         window.show()
         for i in range(len(NAV)):
@@ -846,8 +796,7 @@ def main():
         window.restore()
 
     server.newConnection.connect(show_existing)
-    if '--tray' not in sys.argv or not QSystemTrayIcon.isSystemTrayAvailable() or not (
-            window.profile.get('password') or window.profile.get('key')):
+    if '--tray' not in sys.argv or not QSystemTrayIcon.isSystemTrayAvailable() or not window.profile:
         window.show()
     app.aboutToQuit.connect(window.engine.halt)
     return app.exec()

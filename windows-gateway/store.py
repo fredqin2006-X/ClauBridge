@@ -13,7 +13,6 @@ import win32crypt
 APP = 'ClauBridge'
 # Keep the existing credential store and workspace key paths across the rename.
 DATA = Path(os.environ['LOCALAPPDATA']) / 'SafeCodeFaithfulTest'
-CC = Path.home() / '.cc-switch/cc-switch.db'
 
 
 def seal(value):
@@ -33,7 +32,7 @@ def midnight():
 
 
 class Store:
-    def __init__(self, folder=DATA, history=CC):
+    def __init__(self, folder=DATA):
         folder.mkdir(parents=True, exist_ok=True)
         self.path = folder / 'desktop.sqlite3'
         with self.db() as db:
@@ -54,8 +53,6 @@ class Store:
                 if len(key) != 43 or not key.isascii():
                     raise ValueError('client.key 格式异常')
                 self._insert(db, 'CC Switch' if legacy.exists() else '默认密钥', key, 0)
-                if legacy.exists() and history and history.exists():
-                    self._history(db, history, key)
 
     @contextmanager
     def db(self):
@@ -63,41 +60,26 @@ class Store:
             conn.row_factory = sqlite3.Row
             yield conn
 
-    def _history(self, db, history, key):
-        try:
-            with closing(sqlite3.connect(history.as_uri() + '?mode=ro', uri=True, timeout=1)) as source:
-                for pid, config in source.execute("SELECT id,settings_config FROM providers "
-                                                  "WHERE app_type='claude' AND name='docker-test'"):
-                    env = json.loads(config)['env']
-                    if env.get('ANTHROPIC_AUTH_TOKEN') != key:
-                        continue
-                    query = """SELECT 1,created_at,status_code,latency_ms,input_tokens,output_tokens,
-                               coalesce(cache_read_tokens,0)+coalesce(cache_creation_tokens,0)
-                               FROM proxy_request_logs WHERE provider_id=? AND app_type='claude'
-                               AND created_at>=? ORDER BY created_at"""
-                    db.executemany("INSERT INTO log(kid,at,code,ms,input,output,cache) VALUES(?,?,?,?,?,?,?)",
-                                   source.execute(query, (pid, int(time.time()) - 7*86400)))
-        except (sqlite3.Error, ValueError, KeyError, TypeError):
-            pass
-
     def save(self, profile):
-        previous = self.profile()
+        if profile.get('kind') != 'vps' or not profile.get('key'):
+            raise ValueError('Expected a VPS workspace profile')
         with self.db() as db:
-            if previous and previous.get('kind') != 'vps' and profile.get('kind') == 'vps':
-                db.execute("INSERT OR REPLACE INTO config VALUES('nas',?)", (seal(json.dumps(previous)),))
             db.execute("INSERT OR REPLACE INTO config VALUES('ssh',?)", (seal(json.dumps(profile)),))
-            if profile.get('kind') != 'vps':
-                db.execute("INSERT OR REPLACE INTO config VALUES('nas',?)", (seal(json.dumps(profile)),))
 
     def profile(self, name='ssh'):
         with self.db() as db:
             row = db.execute("SELECT data FROM config WHERE name=?", (name,)).fetchone()
             if row:
-                return json.loads(open_secret(row[0]))
-            if name == 'nas':
-                profile = self.profile()
-                if profile and profile.get('kind') != 'vps':
+                profile = json.loads(open_secret(row[0]))
+                if name != 'ssh' or (profile.get('kind') == 'vps' and profile.get('key')):
                     return profile
+
+    def snapshot_path(self):
+        return self.profile('quota-snapshot') or (self.profile() or {}).get('snapshot', '')
+
+    def save_snapshot(self, path):
+        with self.db() as db:
+            db.execute("INSERT OR REPLACE INTO config VALUES('quota-snapshot',?)", (seal(json.dumps(path)),))
 
     def save_vps_login(self, profile):
         with self.db() as db:

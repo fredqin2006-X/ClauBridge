@@ -1,4 +1,4 @@
-"""Transparent forwarding for a single socket pair, including SSH channels."""
+"""Transparent forwarding between a local socket and an SSH channel."""
 import select
 
 

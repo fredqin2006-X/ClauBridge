@@ -85,13 +85,13 @@ class DesktopTests(unittest.TestCase):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         self.root = Path(folder.name)
-        self.store = Store(self.root, None)
+        self.store = Store(self.root)
 
     def test_issue_pause_revoke(self):
         key = self.store.issue('test')
         self.assertEqual(len(key), 43)
         self.assertNotIn(key.encode(), self.store.path.read_bytes())
-        self.assertEqual(Store(self.root, None).secret(2), key)
+        self.assertEqual(Store(self.root).secret(2), key)
         self.assertEqual(self.store.admit(key, False)[0], 200)
         self.store.change(2, 'new', 5, False)
         self.assertEqual(self.store.admit(key)[0], 401)
@@ -123,10 +123,13 @@ class DesktopTests(unittest.TestCase):
         self.assertTrue(meter.done)
 
     def test_profile_and_quota(self):
-        profile = dict(password='dummy-credential', user='fake')
+        profile = dict(kind='vps', key='synthetic-workspace-key-path', user='fake', snapshot='legacy.json')
         self.store.save(profile)
-        self.assertNotIn(profile['password'].encode(), self.store.path.read_bytes())
+        self.assertNotIn(profile['key'].encode(), self.store.path.read_bytes())
         self.assertEqual(self.store.profile(), profile)
+        self.assertEqual(self.store.snapshot_path(), 'legacy.json')
+        self.store.save_snapshot('new.json')
+        self.assertEqual(Store(self.root).snapshot_path(), 'new.json')
         raw = json.dumps(dict(state='available', sampled_at=1000,
                               windows=dict(five_hour=dict(used=17.5, resets_at=1400), seven_day=dict(used=115))))
         self.assertEqual(quota(raw, 1100), {'five_hour': (17.5, 1400, 1000, False)})

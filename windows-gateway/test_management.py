@@ -15,7 +15,7 @@ from build_remote import stage
 from controls import HERE, ICONS
 from desktop_profile import DesktopProfile
 from management import OPS, STEPS, plan
-from store import Store
+from store import Store, seal
 
 
 class ManagementTests(unittest.TestCase):
@@ -29,7 +29,7 @@ class ManagementTests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
-        self.store = Store(self.root, None)
+        self.store = Store(self.root)
 
     def window(self):
         w = Window(self.store)
@@ -73,17 +73,19 @@ class ManagementTests(unittest.TestCase):
         ops.process.waitForFinished(2500)
         self.assertEqual(ops.process.exitCode(), 0)
 
-    def test_route_preserved(self):
-        nas = dict(host='test', user='nas', password='dummy-password')
-        self.store.save(nas)
+    def test_legacy_route_is_not_loaded(self):
+        legacy = seal(json.dumps(dict(host='lab.example.invalid', user='operator', password='synthetic')))
         with self.store.db() as db:
-            db.execute("DELETE FROM config WHERE name='nas'")
+            db.executemany("INSERT INTO config VALUES(?,?)", [('ssh', legacy), ('nas', legacy)])
+        self.assertIsNone(self.store.profile())
+        w = self.window()
+        self.assertEqual(w.engine.status, '待配置')
+        self.assertIn('未接入 VPS', w.target.text())
         vps = dict(kind='vps', key='workspace-key', pin='test')
         self.store.save(vps)
-        self.assertEqual(self.store.profile(), vps)
-        self.assertEqual(self.store.profile('nas'), nas)
-        self.store.save(self.store.profile('nas'))
-        self.assertEqual(self.store.profile(), nas)
+        self.assertEqual(Store(self.root).profile(), vps)
+        with self.store.db() as db:
+            self.assertEqual(db.execute("SELECT data FROM config WHERE name='nas'").fetchone()[0], legacy)
 
     def test_remembered_vps_login(self):
         login = dict(host='server.invalid', user='operator', port=2222,
@@ -112,7 +114,7 @@ class ManagementTests(unittest.TestCase):
         self.assertNotIn(login['password'].encode(), self.store.path.read_bytes())
         self.assertIsNone(self.store.profile())
 
-        self.store = Store(self.root, None)
+        self.store = Store(self.root)
         self.assertEqual(self.store.profile('vps-login'), login)
         w = self.window()
         w.ops.call = Mock()
@@ -140,7 +142,7 @@ class ManagementTests(unittest.TestCase):
         op, payload, connected, _ = w.ops.call.call_args.args
         self.assertEqual((op, payload), ('connect', login))
         connected(snapshot)
-        self.assertIsNone(Store(self.root, None).profile('vps-login'))
+        self.assertIsNone(Store(self.root).profile('vps-login'))
 
     def test_deploy_queue(self):
         w = self.window()

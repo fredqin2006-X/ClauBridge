@@ -34,7 +34,7 @@ gateway = HERE.parent / 'gateway'
 args = [sys.executable, '-m', 'PyInstaller', '--noconfirm', '--windowed', '--onedir',
         '--name', APP, '--icon', str(build / 'gateway.ico'), '--specpath', str(build),
         '--workpath', str(build / 'pyinstaller'), '--version-file', str(HERE / 'version.txt'),
-        '--paths', str(gateway), '--paths', str(gateway / 'nas'), '--paths', str(remote),
+        '--paths', str(gateway), '--paths', str(remote),
         '--hidden-import=faithful_desktop', '--hidden-import=win32timezone',
         '--add-data', str(HERE.parent / 'safe-code-faithful-proxy-sourcecode/LICENSE') + ';licenses/safe-code',
         '--add-data', str(HERE / 'style.qss') + ';.',

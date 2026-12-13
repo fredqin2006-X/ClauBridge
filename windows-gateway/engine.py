@@ -16,12 +16,12 @@ from store import quota
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / 'gateway'))
-sys.path.insert(0, str(ROOT / 'gateway/nas'))
-from nas import NAS, BASE, wire, local, relay
+import local
+import wire
+from transport import relay
 
 sys.path.insert(0, str(wire.REMOTE))
 ADDRESS = 'http://127.0.0.1:18643'
-PROFILE = dict(host='', user='', port=22, password='', snapshot='')
 VPS_TUNNEL = """
 import os,select,socket,pathlib,sys
 first=os.read(0,65536)
@@ -198,27 +198,21 @@ class Server(ThreadingHTTPServer):
         pass
 
 
-class Connection(NAS):
+class Connection:
     def __init__(self, config):
         self.profile = config
-        self.user = config['user']
-        self.password = config.get('password')
-        self.vps = config.get('kind') == 'vps'
         self.connection = paramiko.SSHClient()
-        if self.vps:
-            self.connection.load_host_keys(config['known'])
-            endpoint = config['host'] if config['port'] == 22 else f"[{config['host']}]:{config['port']}"
-            trusted = self.connection.get_host_keys().lookup(endpoint)
-            if not trusted or any(k.fingerprint != config['pin'] for k in trusted.values()):
-                raise paramiko.SSHException('VPS host key changed')
-        else:
-            self.connection.load_system_host_keys()
+        self.connection.load_host_keys(config['known'])
+        endpoint = config['host'] if config['port'] == 22 else f"[{config['host']}]:{config['port']}"
+        trusted = self.connection.get_host_keys().lookup(endpoint)
+        if not trusted or any(k.fingerprint != config['pin'] for k in trusted.values()):
+            raise paramiko.SSHException('VPS host key changed')
 
     def __enter__(self):
         try:
             self.connection.connect(self.profile['host'], port=self.profile['port'],
-                                    username=self.user, password=self.password, timeout=6,
-                                    key_filename=self.profile.get('key'),
+                                    username=self.profile['user'], timeout=6,
+                                    key_filename=self.profile['key'],
                                     banner_timeout=7, auth_timeout=8, allow_agent=False, look_for_keys=False)
             self.connection.get_transport().set_keepalive(15)
             return self
@@ -226,27 +220,35 @@ class Connection(NAS):
             self.connection.close()
             raise
 
+    def __exit__(self, *args):
+        self.connection.close()
+
+    def run(self, *argv):
+        stdin, stdout, stderr = self.connection.exec_command(shlex.join(argv), timeout=180)
+        stdin.channel.shutdown_write()
+        output = stdout.read().decode()
+        error = stderr.read().decode()
+        if stdout.channel.recv_exit_status():
+            raise RuntimeError(error.strip() or 'Remote command failed')
+        return output.strip()
+
     def inspect(self):
         start = time.monotonic()
         # Select only non-secret OS statistics and the optional subscription snapshot.
         stats = json.loads(self.run('python3', '-c', '''
-import json,os,platform,shutil,sys,pathlib
-vps = sys.argv[1]=='vps'
-base = pathlib.Path.home()/'.local/state/scfd-vps' if vps else pathlib.Path(sys.argv[1])
+import json,platform,shutil,pathlib
+base = pathlib.Path.home()/'.local/state/scfd-vps'
 mem = {l.split(':')[0]: int(l.split()[1]) for l in pathlib.Path('/proc/meminfo').read_text().splitlines()}
 disk = shutil.disk_usage(base)
-snapshot = base / 'state/subscription-snapshot.json'
-if vps:
-    snapshot=pathlib.Path.home()/'.local/state/safe-code-desktop-api/subscription-snapshot.json'
+snapshot=pathlib.Path.home()/'.local/state/safe-code-desktop-api/subscription-snapshot.json'
 print(json.dumps(dict(kernel=platform.system()+' '+platform.release(),arch=platform.machine(),
     cores=os.cpu_count(),load=round(os.getloadavg()[0],2),mem=mem['MemTotal'],free=mem['MemAvailable'],
     disk=disk.total,available=disk.free, uptime=int(float(pathlib.Path('/proc/uptime').read_text().split()[0])),
     snapshot=snapshot.read_text() if snapshot.is_file() and snapshot.stat().st_size<65536 else '')))
-''', 'vps' if self.vps else BASE))
+'''))
         stats['ping'] = round((time.monotonic()-start)*1000)
         stats['quota'] = quota(stats.pop('snapshot'))
-        if self.vps:
-            ok = self.run('python3', '-IB', '-c', '''
+        ok = self.run('python3', '-IB', '-c', '''
 from pathlib import Path
 import socket
 with socket.socket(socket.AF_UNIX) as sock:
@@ -257,11 +259,7 @@ with socket.socket(socket.AF_UNIX) as sock:
         print('ok' if sock.recv(128).split()[1:2]==[b'401'] else 'fail')
     except OSError:print('fail')
 ''')
-            stats['health'] = {'忠实代理': 'healthy' if ok == 'ok' else 'offline'}
-        else:
-            ps = self.compose('ps', '--format', 'json')
-            rows = json.loads(ps) if ps.startswith('[') else [json.loads(line) for line in ps.splitlines() if line]
-            stats['health'] = {row['Service']: row.get('Health') or row['State'] for row in rows}
+        stats['health'] = {'忠实代理': 'healthy' if ok == 'ok' else 'offline'}
         stats['time'] = time.time()
         return stats
 
@@ -272,12 +270,10 @@ def listen(ssh, store, busy, port=18643):
 
     class Tunnel(socketserver.BaseRequestHandler):
         def handle(self):
-            with (channels.take() if channels else transport.open_session(timeout=8)) as channel:
-                if not channels:
-                    channel.exec_command('exec nc -U ' + shlex.quote(BASE + '/ingress/api.sock'))
+            with channels.take() as channel:
                 relay(self.request, channel)
 
-    secret = ssh.run('cat', '.local/state/scfd-vps/service' if ssh.vps else BASE + '/private/service')
+    secret = ssh.run('cat', '.local/state/scfd-vps/service')
     if len(secret) < 32:
         raise ValueError('Invalid remote configuration')
     with socketserver.ThreadingTCPServer(('127.0.0.1', 0), Tunnel) as tunnel, \
@@ -286,9 +282,9 @@ def listen(ssh, store, busy, port=18643):
         server.local_key = secrets.token_urlsafe(32)
         server.tunnel_port = tunnel.server_address[1]
         server.service_key, server.with_tools = secret, True
-        server.vps = ssh.vps
+        server.vps = True
         tunnel.daemon_threads = True
-        channels = VpsChannels(transport) if ssh.vps else None
+        channels = VpsChannels(transport)
         for instance in (server, tunnel):
             threading.Thread(target=instance.serve_forever, args=(0.1,), daemon=True).start()
         try:
@@ -296,8 +292,7 @@ def listen(ssh, store, busy, port=18643):
         finally:
             server.shutdown()
             tunnel.shutdown()
-            if channels:
-                channels.close()
+            channels.close()
 
 
 class Engine:
@@ -346,9 +341,8 @@ class Engine:
                             while not self.stop.is_set():
                                 self.refresh.clear()
                                 self.stats = ssh.inspect()
-                                expected = ('忠实代理',) if ssh.vps else ('provider', 'worker')
-                                self.status = ('运行中' if all(self.stats['health'].get(k) == 'healthy'
-                                                 for k in expected) else '服务异常')
+                                self.status = ('运行中' if self.stats['health'].get('忠实代理') == 'healthy'
+                                               else '服务异常')
                                 if self.refresh.wait(30):
                                     continue
                                 if not ssh.connection.get_transport().is_active():

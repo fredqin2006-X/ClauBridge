@@ -19,7 +19,6 @@ import wire
 
 fixture = runpy.run_path(str(wire.REMOTE.parents[2] / 'tools' / 'test_faithful_desktop.py'))
 import backend
-from nas.provider import provider_body
 
 
 SERIAL_CLI = fixture['FAKE_CLAUDE'].split("if 'USE_TOOL' in text and bridge:")[0] + r'''
@@ -364,25 +363,6 @@ class GatewayTests(unittest.TestCase):
                 wire.new_key(path)
             with self.assertRaises(ValueError):
                 local.local_server(0, 12345, self.client_key, self.client_key)
-
-    def test_provider_qualifies_only_declared_aliases(self):
-        class Response(BytesIO):
-            status = 200
-
-            def getheader(self, *args):
-                return 'text/event-stream'
-
-        def event(name):
-            block = {'type': 'tool_use', 'name': name}
-            return b'data: ' + json.dumps({'type': 'content_block_start', 'content_block': block}).encode() + b'\n'
-
-        tools = [{'name': 'mcp__desktop__Agent'}]
-        body = Response(event('Agent') + event('mcp__desktop_Agent') + event('Bash') + b'data: [DONE]\n')
-        self.assertEqual(b''.join(provider_body(body, tools)), event('mcp__desktop__Agent') * 2 +
-                         event('Bash') + b'data: [DONE]\n')
-        tools.append({'name': 'mcp__desktop__mcp__desktop_Agent'})
-        body = Response(event('mcp__desktop_Agent'))
-        self.assertEqual(b''.join(provider_body(body, tools)), event('mcp__desktop_Agent'))
 
     def test_agent_separation(self):
         self.start()

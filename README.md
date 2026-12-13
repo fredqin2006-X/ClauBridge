@@ -1,6 +1,6 @@
 # ClauBridge
 
-ClauBridge 是面向 Windows 的本地 Anthropic Messages 网关。兼容客户端连接 `http://127.0.0.1:18643`，网关经 SSH 将请求转发到自管服务器上的 Unix Socket，流式响应循原路返回。桌面程序提供托盘控制、API 密钥管理、日请求上限，以及 Ubuntu 后端部署与维护。
+ClauBridge 是面向 Windows 和自管 Ubuntu VPS 的本地 Anthropic Messages 网关。兼容客户端连接 `http://127.0.0.1:18643`，网关经 SSH 将请求转发到 VPS 上的 Unix Socket，流式响应循原路返回。桌面程序提供托盘控制、API 密钥管理、日请求上限和 VPS 部署维护。
 
 ```mermaid
 flowchart LR
@@ -9,7 +9,7 @@ flowchart LR
         G["ClauBridge 网关<br/>127.0.0.1:18643"]
         C <-->|"Messages / SSE"| G
     end
-    subgraph S["自管服务器"]
+    subgraph S["自管 Ubuntu VPS"]
         U["私有 Unix Socket"]
         F["忠实代理"]
         N["远端 Claude Code"]
@@ -24,11 +24,9 @@ flowchart LR
 
 ## 开始使用
 
-1. 在 GitHub Release 下载 Windows x64 ZIP，完整解压后运行 `ClauBridge.exe`。[下载 v1.0](https://github.com/fredqin2006-X/ClauBridge/releases/tag/v1.0) · [从源码构建](windows-gateway/README.md#开发)
+1. 在 GitHub Release 下载 Windows x64 ZIP，完整解压后运行 `ClauBridge.exe`。[下载最新版](https://github.com/fredqin2006-X/ClauBridge/releases/latest) · [从源码构建](windows-gateway/README.md#开发)
 2. 在部署模式连接受信任的 Ubuntu 服务器，核对 SSH 主机指纹，部署代理后端。进入远端工作账户完成 Claude Code 登录，再选择「接入网关」。
 3. 在「API 密钥」创建一枚本机密钥。为兼容客户端设置基础地址 `http://127.0.0.1:18643`，并填入这枚密钥。客户端自行附加 `/v1/messages`。
-
-可选的 NAS 后端使用独立的 DeepSeek Anthropic 兼容端点。[NAS 部署说明](gateway/nas/README.md)
 
 ## 与 Safe Code 的关系
 
