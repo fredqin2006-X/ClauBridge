@@ -1,6 +1,6 @@
 # ClauBridge 桌面版
 
-按下文生成 Windows x64 ZIP。完整解压后双击 `ClauBridge\ClauBridge.exe`，请将 `_internal` 文件夹与 EXE 放在一起。
+下载或按下文构建 Windows x64 ZIP。完整解压后双击 `ClauBridge\ClauBridge.exe`，请将 `_internal` 文件夹与 EXE 放在一起。[下载 v1.0](https://github.com/fredqin2006-X/ClauBridge/releases/tag/v1.0)
 
 ## 使用
 

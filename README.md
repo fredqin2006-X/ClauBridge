@@ -24,7 +24,7 @@ flowchart LR
 
 ## 开始使用
 
-1. 生成 Windows x64 ZIP。完整解压后运行 `ClauBridge.exe`。[Windows 构建说明](windows-gateway/README.md#开发)
+1. 在 GitHub Release 下载 Windows x64 ZIP，完整解压后运行 `ClauBridge.exe`。[下载 v1.0](https://github.com/fredqin2006-X/ClauBridge/releases/tag/v1.0) · [从源码构建](windows-gateway/README.md#开发)
 2. 在部署模式连接受信任的 Ubuntu 服务器，核对 SSH 主机指纹，部署代理后端。进入远端工作账户完成 Claude Code 登录，再选择「接入网关」。
 3. 在「API 密钥」创建一枚本机密钥。为兼容客户端设置基础地址 `http://127.0.0.1:18643`，并填入这枚密钥。客户端自行附加 `/v1/messages`。
 
