@@ -1,0 +1,177 @@
+diff --git a/src/SafeCode.Core/Remote/desktop_gateway.py b/src/SafeCode.Core/Remote/desktop_gateway.py
+index 02fb9d9..0ad00de 100644
+--- a/src/SafeCode.Core/Remote/desktop_gateway.py
++++ b/src/SafeCode.Core/Remote/desktop_gateway.py
+@@ -1238,7 +1238,7 @@ class DesktopHistory:
+                 raise GatewayError('对话已有新消息，请刷新历史后重试。', 409)
+ 
+     def save(self, conversation, tail, request_id, response):
+-        reply = json.dumps(response, ensure_ascii=False) if conversation.scope else None
++        reply = json.dumps(response, ensure_ascii=False) if conversation.scope and response is not None else None
+         if reply and len(reply.encode()) > MAX_REQUEST:
+             reply = None
+         with closing(sqlite3.connect(self.path)) as db, db:
+diff --git a/src/SafeCode.Core/Remote/faithful_desktop.py b/src/SafeCode.Core/Remote/faithful_desktop.py
+index a4d50f8..281a788 100644
+--- a/src/SafeCode.Core/Remote/faithful_desktop.py
++++ b/src/SafeCode.Core/Remote/faithful_desktop.py
+@@ -218,8 +218,7 @@ class FaithfulMessagesStream:
+                 return any(flags & events for _, flags in poll.poll(0))
+             if not select.select([connection], [], [], 0)[0]:
+                 return False
+-            with socket.socket(fileno=os.dup(connection.fileno())) as tcp:
+-                return not tcp.recv(1, socket.MSG_PEEK | socket.MSG_DONTWAIT)
++            return not connection.recv(1, socket.MSG_PEEK)
+         except BlockingIOError:
+             return False
+         except (OSError, ValueError):
+@@ -272,6 +271,7 @@ class FaithfulTurn:
+         self.usage = {}
+         self.message_id = None
+         self.usage_model = None
++        self.input_confirmed = False
+         self.exited = False
+         self.exit_code = None
+         self.stderr_tail = ''
+@@ -674,6 +674,7 @@ class FaithfulBackend:
+         try:
+             if results:
+                 turn = conversation.turn
++                turn.input_confirmed = False
+                 self.submit_results(turn, supplied)
+             else:
+                 turn = self._spawn(manager, conversation, data, stream)
+@@ -684,6 +685,12 @@ class FaithfulBackend:
+                 last_exchange = [messages[-1], {'role': 'assistant', 'content': response['content']}]
+                 manager.history.save(conversation, dg.history_signature(last_exchange, scope), request_id, response)
+             return response
++        except ConnectionAbortedError:
++            conversation.close()
++            save_input = getattr(manager.history, 'save_interrupted_input', None)
++            if save_input and turn and turn.input_confirmed and scope and conversation.session_id and not transient:
++                save_input(conversation)
++            raise
+         except Exception:
+             conversation.close()
+             raise
+@@ -785,6 +792,7 @@ class FaithfulBackend:
+ 
+     def _drive(self, manager, conversation, turn, data, stream, requested_model):
+         turn.stream = dg.StreamMessage()
++        previous_message_id = turn.message_id
+         deadline = time.monotonic() + TURN_TIMEOUT
+         dispatch_ms = int(time.time() * 1000)
+         meter = self.open_live_usage() if self.open_live_usage is not None else None
+@@ -797,6 +805,9 @@ class FaithfulBackend:
+         provider_status = None
+         stop = 'end_turn'
+         content = []
++        assistant_tool_use = False
++        unconfirmed_results = {b['tool_use_id'] for b in dg.blocks(data['messages'][-1]['content'])
++                               if b.get('type') == 'tool_result'}
+         while True:
+             if stream is not None and stream.send_events and stream.disconnected():
+                 raise ConnectionAbortedError('桌面客户端已断开，本轮忠实代理已停止。')
+@@ -816,8 +827,10 @@ class FaithfulBackend:
+                     raise dg.GatewayError('VPS 上的 Claude Code 未完整返回本批工具调用。', 502)
+                 raise dg.GatewayError('等待 VPS 上的 Claude Code 响应超时。', 504)
+             try:
+-                event = turn.events.get(timeout=max(0.05, remaining))
++                event = turn.events.get(timeout=min(1.0, remaining))
+             except queue.Empty:
++                if stream is not None:
++                    stream.queue_ping()
+                 continue
+             op = event.get('op')
+             if op == 'event':
+@@ -827,9 +840,16 @@ class FaithfulBackend:
+                 kind = line.get('type')
+                 if kind == 'stream_event':
+                     native = line.get('event', {})
++                    # A tool continuation can start with the previous message's trailing events.
++                    if not turn.stream.started and native.get('type') != 'message_start':
++                        continue
+                     turn.stream.feed(native)
+                     if native.get('type') == 'message_start':
+                         message = native.get('message', {})
++                        if previous_message_id and previous_message_id == message.get('id'):
++                            turn.stream = dg.StreamMessage()
++                            continue
++                        turn.input_confirmed = True
+                         turn.message_id = message.get('id')
+                         turn.usage_model = message.get('model')
+                         turn.usage = message.get('usage', {}).copy()
+@@ -853,7 +873,15 @@ class FaithfulBackend:
+                                 provider_status = dg.anthropic_error(line, block.get('text')) or provider_status
+                         continue
+                     message = line.get('message', {})
+-                    content = message.get('content', [])
++                    if previous_message_id and message.get('id') == previous_message_id:
++                        continue
++                    turn.input_confirmed = True
++                    blocks = message.get('content', [])
++                    if not turn.stream.started and turn.message_id == message.get('id'):
++                        content.extend(blocks)
++                    else:
++                        content = list(blocks)
++                    assistant_tool_use = not turn.stream.started and message.get('stop_reason') == 'tool_use'
+                     if turn.message_id != message.get('id'):
+                         turn.usage = {}
+                         turn.message_id = message.get('id')
+@@ -864,6 +892,12 @@ class FaithfulBackend:
+                             turn.usage[key] = value
+                     manager.count_usage({'id': turn.message_id, 'usage': turn.usage, 'model': message.get('model')},
+                                         turn.turn_id)
++                elif kind == 'user' and unconfirmed_results and not line.get('parent_tool_use_id'):
++                    for block in dg.blocks(line.get('message', {}).get('content', [])):
++                        if block.get('type') == 'tool_result':
++                            unconfirmed_results.discard(block.get('tool_use_id'))
++                    if not unconfirmed_results:
++                        turn.input_confirmed = True
+                 elif kind == 'result':
+                     manager.record_result(turn.turn_id, line.get('usage', {}))
+                     if line.get('is_error'):
+@@ -874,6 +908,8 @@ class FaithfulBackend:
+                             content = turn.stream.partial()
+                         else:
+                             raise dg.GatewayError('VPS 上的 Claude Code 未能完成模型请求。', status or 502)
++                    if assistant_tool_use:
++                        raise dg.GatewayError('VPS 上的 Claude Code 未完整返回本批工具调用。', 502)
+                     stop = 'max_tokens' if truncated else 'end_turn'
+                     if not truncated:
+                         content = turn.stream.partial() or content
+@@ -881,20 +917,20 @@ class FaithfulBackend:
+             elif op == 'exit':
+                 if (event.get('code') != 0) and not truncated:
+                     raise dg.GatewayError('VPS 上的 Claude Code 异常退出，请检查其运行状态。', 502)
+-                if turn.pending or turn.stream.stop == 'tool_use':
++                if turn.pending or turn.stream.stop == 'tool_use' or assistant_tool_use:
+                     raise dg.GatewayError('VPS 上的 Claude Code 在完整返回本批工具调用前已退出。', 502)
+                 stop = 'max_tokens' if truncated else 'end_turn'
+                 content = turn.stream.partial() or content
+                 break
+-            # A parked batch completes when every streamed tool_use has its MCP call.
++            # A CLI retry may produce a complete assistant message without partial events.
+             streamed_tools = turn.stream.stop == 'tool_use'
+-            if (turn.pending or streamed_tools) and batch_deadline is None:
++            if (turn.pending or streamed_tools or assistant_tool_use) and batch_deadline is None:
+                 batch_deadline = time.monotonic() + BATCH_GRACE
+-            if streamed_tools and turn.pending:
+-                partial = turn.stream.partial()
+-                expected = [b for b in partial if b.get('type') == 'tool_use']
++            if (streamed_tools or assistant_tool_use) and turn.pending:
++                blocks = turn.stream.partial() if streamed_tools else content
++                expected = [b for b in blocks if b.get('type') == 'tool_use']
+                 if expected and self._batch_complete(turn, expected):
+-                    content = [transform_block(b) for b in partial]
++                    content = [transform_block(b) for b in blocks]
+                     stop = 'tool_use'
+                     break
+         if not content and stop not in ('max_tokens', 'tool_use'):
+@@ -936,4 +972,4 @@ class FaithfulBackend:
+                 call = turn.pending.pop(match)
+                 call.tool_use_id = block['id']
+                 turn.pending[block['id']] = call
+-        return True
+\ No newline at end of file
++        return True

@@ -1,0 +1,14 @@
+VSVersionInfo(
+    ffi=FixedFileInfo(filevers=(0, 1, 2, 0), prodvers=(0, 1, 2, 0)),
+    kids=[
+        StringFileInfo([StringTable('040904b0', [
+            StringStruct('ProductName', 'ClauBridge'),
+            StringStruct('ProductVersion', '0.1.2'),
+            StringStruct('FileDescription', 'ClauBridge'),
+            StringStruct('FileVersion', '0.1.2.0'),
+            StringStruct('InternalName', 'ClauBridge'),
+            StringStruct('OriginalFilename', 'ClauBridge.exe')
+        ])]),
+        VarFileInfo([VarStruct('Translation', [1033, 1200])])
+    ]
+)

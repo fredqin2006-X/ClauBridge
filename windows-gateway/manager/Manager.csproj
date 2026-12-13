@@ -1,0 +1,32 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <OutputType>WinExe</OutputType>
+    <AssemblyName>ClauBridgeManager</AssemblyName>
+    <Product>ClauBridge</Product>
+    <AssemblyTitle>ClauBridge Manager</AssemblyTitle>
+    <UseWindowsForms>true</UseWindowsForms>
+    <UseWPF>true</UseWPF>
+    <NoWarn>$(NoWarn);WFO0003</NoWarn>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <SelfContained>true</SelfContained>
+    <DebugType>none</DebugType>
+    <Upstream>../../safe-code-faithful-proxy-sourcecode</Upstream>
+    <Core>$(Upstream)/src/SafeCode.Core</Core>
+    <Desktop>$(Upstream)/src/SafeCode.Desktop</Desktop>
+  </PropertyGroup>
+  <ItemGroup>
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+    <PackageReference Include="SSH.NET" Version="2026.0.0" />
+    <Compile Include="$(Core)/*.cs" Exclude="$(Core)/Codex*.cs;$(Core)/Integration*.cs;$(Core)/ClaudeUsageSource.cs" />
+    <Compile Include="$(Desktop)/ClipboardImage.cs" />
+    <Compile Include="$(Desktop)/Rdp*.cs;$(Desktop)/WindowsHostControl.cs;$(Desktop)/HostBridgeInstaller.cs;$(Upstream)/src/Shared/RdpResizePreferences.cs" />
+    <EmbeddedResource Include="$(Desktop)/PowerShell/*.ps1" LogicalName="SafeCode.Desktop.PowerShell.%(Filename)%(Extension)" />
+    <EmbeddedResource Include="$(Core)/Remote/*.py" Exclude="$(Core)/Remote/agent.py;$(Core)/Remote/desktop_gateway.py" LogicalName="SafeCode.Core.Remote.%(Filename)%(Extension)" />
+    <EmbeddedResource Include="../build/agent.py;../build/desktop_gateway.py" LogicalName="SafeCode.Core.Remote.%(Filename)%(Extension)" />
+    <EmbeddedResource Include="$(Upstream)/tools/desktop-api/claude_usage.py" LogicalName="SafeCode.Core.PublicApi.claude_usage.py" />
+    <EmbeddedResource Include="../../gateway/backend.py;../../gateway/wire.py;service.py;provision.py" LogicalName="Gateway.%(Filename)%(Extension)" />
+  </ItemGroup>
+</Project>
