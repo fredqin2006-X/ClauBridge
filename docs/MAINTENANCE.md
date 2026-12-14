@@ -1,6 +1,6 @@
 # ClauBridge 维护与发版
 
-适用于 Windows 桌面网关和自管 Ubuntu VPS，基线为 `v1.0.4`。公开仓库只发布 VPS 版。NAS 容器、测试供应商和私有诊断脚本独立维护。两边即便有同名文件，也应逐项比较后移植改动。
+适用于 Windows 桌面网关和自管 Ubuntu VPS，基线为 `v1.0.5`。公开仓库只发布 VPS 版。NAS 私有部署版已停止维护，不再向其移植改动。
 
 [请求时序](img_claubridge_flow.svg) · [路径与内容过滤](../README.md#路径与内容过滤) · [部署和构建](../windows-gateway/README.md) · [发布检查](#发布检查)
 
@@ -24,7 +24,7 @@
 
 | 功能 | 代码入口 | 修改时要保留的行为 |
 | --- | --- | --- |
-| 桌面生命周期 | [app.py](../windows-gateway/app.py)、[controls.py](../windows-gateway/controls.py) | 单实例唤回，关闭窗口进入托盘，显式退出才停止本机服务。活动请求期间阻止手动停止。 |
+| 桌面生命周期 | [app.py](../windows-gateway/app.py)、[controls.py](../windows-gateway/controls.py) | 单实例唤回，关闭窗口进入托盘，显式退出才停止本机服务。活动请求期间阻止手动停止。管理服务器只在“连接设置”中连接和断开，未连接时部署和维护页不可进入。表格按批次刷新，页面切换使用快照过渡，不在活动页面上长期挂载图形效果。 |
 | 接入与计量 | [engine.py](../windows-gateway/engine.py) 的 `Handler`、`Meter`，以及 [store.py](../windows-gateway/store.py) | 仅监听回环地址。每次准入的消息请求占用一次额度，流式写入即时转发。密钥用 DPAPI 保护，记录统计字段。旧 NAS 配置不能被当成 VPS 目标。 |
 | SSH 与探测 | `Connection`、`Engine.run`、`listen`、`VpsChannels`、[transport.py](../gateway/transport.py) | 校验主机指纹，单次使用 SSH 通道，首字节发出后不自动重放。预热失败可重开通道。统计脚本、Socket 探测和 `VPS_TUNNEL` 各自运行在独立解释器中。 |
 | API 与输入 | [local.py](../gateway/local.py)、[wire.py](../gateway/wire.py) | 分离本机凭据和服务凭据。普通请求重建为当前轮与历史摘要，计数留在本机。流式客户端断开时通知上游。保留独立审核分流。 |

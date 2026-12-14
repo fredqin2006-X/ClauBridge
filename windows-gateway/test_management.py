@@ -95,20 +95,16 @@ class ManagementTests(unittest.TestCase):
                         faithful=dict(slots=2))
         w = self.window()
         w.ops.call = Mock()
-
-        def submit_initial(_, title, fields, *args):
-            form = dict(fields)
-            form['服务器地址'].setText(login['host'])
-            form['管理员'].setText(login['user'])
-            form['SSH 端口'].setValue(login['port'])
-            form['登录密码'].setText(login['password'])
-            form[''].setChecked(True)
-            return True
-
-        with patch('management.form', side_effect=submit_initial):
-            w.ops.connect()
+        ops = w.ops
+        ops.host.setText(login['host'])
+        ops.user.setText(login['user'])
+        ops.port.setValue(login['port'])
+        ops.password.setText(login['password'])
+        ops.remember.setChecked(True)
+        ops.connect()
         op, payload, connected, _ = w.ops.call.call_args.args
         self.assertEqual((op, payload), ('connect', login))
+        self.assertFalse(ops.password.text())
         self.assertIsNone(self.store.profile('vps-login'))
         connected(snapshot)
         self.assertNotIn(login['password'].encode(), self.store.path.read_bytes())
@@ -118,27 +114,22 @@ class ManagementTests(unittest.TestCase):
         self.assertEqual(self.store.profile('vps-login'), login)
         w = self.window()
         w.ops.call = Mock()
-
-        def submit_changed(_, title, fields, *args):
-            form = dict(fields)
-            self.assertEqual(form['服务器地址'].text(), login['host'])
-            self.assertEqual(form['管理员'].text(), login['user'])
-            self.assertEqual(form['SSH 端口'].value(), login['port'])
-            self.assertFalse(form['登录密码'].text())
-            form['服务器地址'].setText('other.invalid')
-            return True
-
-        with patch('management.form', side_effect=submit_changed):
-            w.ops.connect()
+        ops = w.ops
+        self.assertEqual(ops.host.text(), login['host'])
+        self.assertEqual(ops.user.text(), login['user'])
+        self.assertEqual(ops.port.value(), login['port'])
+        self.assertFalse(ops.password.text())
+        self.assertTrue(ops.remember.isChecked())
+        self.assertIn('已保存', ops.password.placeholderText())
+        ops.host.setText('other.invalid')
+        self.assertNotIn('已保存', ops.password.placeholderText())
+        ops.connect()
         w.ops.call.assert_not_called()
         w.message.assert_called_once()
 
-        def forget(_, title, fields, *args):
-            dict(fields)[''].setChecked(False)
-            return True
-
-        with patch('management.form', side_effect=forget):
-            w.ops.connect()
+        ops.host.setText(login['host'])
+        ops.remember.setChecked(False)
+        ops.connect()
         op, payload, connected, _ = w.ops.call.call_args.args
         self.assertEqual((op, payload), ('connect', login))
         connected(snapshot)
@@ -168,17 +159,68 @@ class ManagementTests(unittest.TestCase):
     def test_layout(self):
         w = self.window()
         w.resize(946, 655)
+        ops = w.ops
+        self.assertFalse(hasattr(ops, 'link'))
+        self.assertTrue(w.pages.widget(4).isAncestorOf(ops.host))
         for n in (5, 6):
+            w.message.reset_mock()
             w.select(n)
             self.app.processEvents()
-            self.assertTrue(w.ops.link.isVisible())
+            self.assertEqual(w.pages.currentIndex(), 4)
+            self.assertTrue(w.nav[4].isChecked())
+            self.assertFalse(w.nav[n].isChecked())
+            w.message.assert_called_once()
+            self.assertIn('连接设置', w.message.call_args.args[0])
+        self.assertTrue(w.nav[5].property('locked'))
+        self.assertTrue(ops.connect_button.isVisibleTo(w))
+        self.assertFalse(ops.disconnect_button.isVisibleTo(w))
+        ops.accept(dict(host='test.invalid', port=22,
+                        server=dict(osName='Ubuntu', statuses={}, hostname='test')))
+        w.tick()
+        self.assertFalse(w.nav[5].property('locked'))
+        self.assertFalse(ops.host.isEnabled())
+        self.assertTrue(ops.disconnect_button.isVisibleTo(w))
+        for n in (5, 6):
+            w.message.reset_mock()
+            w.select(n)
+            self.app.processEvents()
+            self.assertEqual(w.pages.currentIndex(), n)
+            w.message.assert_not_called()
             self.assertFalse(w.start_stop.isVisible())
             self.assertEqual(w.width(), 946)
+        ops.clear()
+        self.assertEqual(w.pages.currentIndex(), 4)
+        self.assertTrue(w.nav[6].property('locked'))
         self.assertFalse(w.ops.actions['bind'][0].isEnabled())
         self.assertIn('chevron-down.svg', stylesheet())
         self.assertTrue((ICONS/'chevron-up.svg').exists())
         self.assertEqual(len(w.ops.rows), 8)
         self.assertFalse(any('codex' in k for k in w.ops.actions))
+
+    def test_unconnected_actions_open_settings(self):
+        w = self.window()
+        w.ops.call = Mock()
+        w.show_page(6)
+        w.ops.run('rdp')
+        w.ops.deploy()
+        w.ops.refresh()
+        w.ops.call.assert_not_called()
+        self.assertEqual(w.pages.currentIndex(), 4)
+        self.assertEqual(w.message.call_count, 3)
+
+    def test_table_refresh_is_batched(self):
+        w = self.window()
+        kid = self.store.keys()[0]['id']
+        with self.store.db() as db:
+            db.executemany("INSERT INTO log(kid,at,code,ms,input,output,cache) VALUES(?,?,200,900,10,20,30)",
+                           [(kid, 1700000000 + i) for i in range(60)])
+        w.select(3)
+        self.assertEqual(w.history.rowCount(), 50)
+        before = w.history.item(0, 0)
+        w.tick()
+        self.assertIs(w.history.item(0, 0), before)
+        header = w.history.horizontalHeader()
+        self.assertEqual(header.sectionResizeMode(0), header.ResizeMode.ResizeToContents)
 
     def test_desktop_reversible(self):
         folder = self.root / 'client'

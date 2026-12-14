@@ -40,17 +40,33 @@ def plan(selected, done):
     return [k for k in STEPS if k in needed]
 
 
-def scroll(layout):
+def surface(layout):
+    """A borderless scroll area that shows whatever lies beneath it, so no extra white sheet appears."""
     area = QScrollArea()
     area.setWidgetResizable(True)
+    area.setFrameShape(QFrame.NoFrame)
     area.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
     content = QWidget()
     content.setObjectName('sheet')
     area.setWidget(content)
+    area.viewport().setAutoFillBackground(False)
+    content.setAutoFillBackground(False)
     layout.addWidget(area, 1)
-    result = box(content, gap=0)
+    return content
+
+
+def scroll(layout):
+    result = box(surface(layout), gap=0)
     result.setContentsMargins(0, 0, 8, 0)
     return result
+
+
+def field(caption, widget):
+    column = box(gap=5)
+    column.addWidget(label(caption, 'caption'))
+    column.addWidget(widget)
+    column.addStretch()
+    return column
 
 
 def edit(value='', secret=False, hint=''):
@@ -107,26 +123,88 @@ class Management:
         self.failed = ''
         self.start = 0
         self.closing = False
-        self.link = button('连接服务器', 'plug', self.connect, 'main')
         self.headers = []
         self.rows = {}
         self.actions = {}
         self.badges = {}
         self.custom = set()
+        self.pill = None
+
+    def connection(self, layout):
+        """Administrator login, shown on the connection settings page. The only place to connect."""
+        frame = QFrame()
+        frame.setObjectName('card')
+        body = box(frame, gap=14, margin=18)
+        self.pill = label('', 'pill')
+        self.summary = label('', 'small')
+        row(body, label('服务器登录', 'section'), self.pill, None, self.summary, gap=10)
+        saved = self.w.store.profile('vps-login')
+        ip, login, number = (saved['host'], saved['user'], saved['port']) if saved else self.previous
+        self.host, self.user = edit(ip, hint='IP 地址或域名'), edit(login, hint='root 或免密 sudo 用户')
+        self.port, self.password = spin(number, 65535), edit(secret=True)
+        self.remember = QCheckBox('在此电脑记住登录信息')
+        self.remember.setChecked(saved is not None)
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(16)
+        grid.setVerticalSpacing(12)
+        grid.setColumnStretch(0, 3)
+        grid.setColumnStretch(1, 2)
+        grid.addLayout(field('服务器地址', self.host), 0, 0)
+        grid.addLayout(field('SSH 端口', self.port), 0, 1)
+        grid.addLayout(field('管理员', self.user), 1, 0)
+        grid.addLayout(field('登录密码', self.password), 1, 1)
+        body.addLayout(grid)
+        for item in (self.host, self.user):
+            item.textChanged.connect(self.password_hint)
+        self.port.valueChanged.connect(self.password_hint)
+        for item in (self.host, self.user, self.password):
+            item.returnPressed.connect(self.connect)
+        self.password_hint()
+        self.connect_button = button('连接并检查', 'plug', self.connect, 'main')
+        self.connect_button.setMinimumWidth(122)
+        self.disconnect_button = button('断开连接', 'unplug', self.disconnect, 'soft')
+        self.disconnect_button.setMinimumWidth(110)
+        row(body, self.remember, None, self.disconnect_button, self.connect_button)
+        self.connection_note = label('', 'small', True)
+        body.addWidget(rule())
+        body.addWidget(self.connection_note)
+        layout.addWidget(frame)
+
+    def endpoint(self):
+        return self.host.text().strip(), self.user.text().strip(), self.port.value()
+
+    def saved_login(self):
+        saved = self.w.store.profile('vps-login')
+        return saved, ((saved['host'], saved['user'], saved['port']) if saved else None)
+
+    def password_hint(self):
+        same = self.endpoint() == self.saved_login()[1]
+        self.password.setPlaceholderText('留空使用已保存密码' if same else 'SSH 登录密码')
+
+    def focus_login(self):
+        if self.pill is None or self.info:
+            return
+        empty = next((f for f in (self.host, self.user) if not f.text().strip()), None)
+        (empty or (self.password if not self.saved_login()[0] else self.connect_button)).setFocus()
 
     def header(self, layout):
         text = label('', 'value')
         text.setMaximumWidth(460)
         log = button('', 'history', self.logs, 'icon', '操作记录')
-        row(layout, text, None, log)
+        settings = button('连接设置', 'server', lambda: self.w.select(4), 'action')
+        row(layout, text, None, settings, log)
         self.headers.append(text)
 
     def deployment(self, layout):
-        layout.setSpacing(9)
+        layout.setSpacing(10)
         self.header(layout)
-        sheet = scroll(layout)
-        for key, (symbol, title, desc) in STEPS.items():
-            sheet.addWidget(rule())
+        frame = QFrame()
+        frame.setObjectName('card')
+        sheet = scroll(box(frame, gap=0, margin=6))
+        layout.addWidget(frame, 1)
+        for index, (key, (symbol, title, desc)) in enumerate(STEPS.items()):
+            if index:
+                sheet.addWidget(rule())
             mark = QCheckBox()
             mark.setAccessibleName('选择' + title)
             mark.setChecked(key not in ('desktop', 'chrome', 'input'))
@@ -145,10 +223,9 @@ class Management:
                 tools.addWidget(button('', 'sliders-horizontal', lambda k=key: self.settings(k), 'icon', '自定义' + title))
             tools.addWidget(command)
             line = row(sheet, mark, image, names, None, message, tools, gap=14)
-            line.setContentsMargins(3, 8, 0, 8)
+            line.setContentsMargins(10, 9, 4, 9)
             self.rows[key] = mark, hint, message, command, tools
         sheet.addStretch()
-        layout.addWidget(rule())
         self.bar = QProgressBar()
         self.bar.setRange(0, len(STEPS))
         self.bar.setTextVisible(False)
@@ -164,19 +241,12 @@ class Management:
     def maintenance(self, layout):
         layout.setSpacing(10)
         self.header(layout)
-        area = QScrollArea()
-        area.setWidgetResizable(True)
-        area.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        content = QWidget()
-        content.setObjectName('sheet')
-        area.setWidget(content)
-        grid = QGridLayout(content)
+        grid = QGridLayout(surface(layout))
         grid.setContentsMargins(0, 0, 10, 0)
         grid.setHorizontalSpacing(14)
         grid.setVerticalSpacing(14)
         grid.setColumnStretch(0, 1)
         grid.setColumnStretch(1, 1)
-        layout.addWidget(area, 1)
         groups = [
             ('远程访问', [
                 ('rdp', 'monitor', '远程桌面', '图形桌面与回环连接',
@@ -237,16 +307,42 @@ class Management:
         for mark in marks:
             mark.setChecked(check)
 
+    def tick_connection(self):
+        if self.pill is None:
+            return
+        data = self.info
+        busy = bool(self.pending)
+        connecting = (self.pending or {}).get('op') == 'connect'
+        state = 'on' if data else 'busy' if connecting else 'off'
+        self.pill.setText({'on': '已连接', 'busy': '连接中', 'off': '未连接'}[state])
+        if self.pill.property('state') != state:
+            self.pill.setProperty('state', state)
+            self.pill.style().unpolish(self.pill)
+            self.pill.style().polish(self.pill)
+        for item in (self.host, self.port, self.user, self.password, self.remember):
+            item.setEnabled(not data and not busy)
+        self.connect_button.setVisible(not data)
+        self.connect_button.setEnabled(not busy)
+        self.connect_button.setText('正在连接' if connecting else '连接并检查')
+        self.disconnect_button.setVisible(bool(data))
+        self.disconnect_button.setEnabled(not busy)
+        server = data.get('server', {})
+        summary = (f"{data['host']}:{data['port']}   ·   {server.get('osName', '')}" if data
+                   else 'Ubuntu   ·   root 或免密 sudo')
+        self.summary.setText(self.summary.fontMetrics().elidedText(summary, Qt.ElideRight, 380))
+        self.summary.setToolTip(summary)
+        self.connection_note.setText(self.activity() or (
+            '已连接。可进入部署模式或维护模式；管理连接与当前网关转发相互独立。' if data else
+            '部署模式和维护模式需要先连接服务器。首次连接时请与服务器控制台核对 SSH 指纹。'))
+
     def tick(self):
+        self.tick_connection()
         if not self.badges:
             return
         data = self.info
         server = data.get('server', {})
         ready = server.get('statuses', {})
         busy = bool(self.pending)
-        self.link.setEnabled(not busy)
-        self.link.setText('断开管理' if data else '连接服务器')
-        self.link.setIcon(icon('unplug' if data else 'plug', 'white'))
         for header in self.headers:
             text = (f"{data['host']}:{data['port']}   ·   {server['osName']}" if data else
                     '服务器   ·   未连接')
@@ -321,42 +417,27 @@ class Management:
         return QMessageBox.question(self.w, '确认操作' + (' · ' + host if host else ''), msg,
             QMessageBox.Ok | QMessageBox.Cancel, QMessageBox.Cancel) == QMessageBox.Ok
 
-    def connect(self, after=None):
-        if self.info:
-            if self.confirm('断开管理员连接将关闭远程桌面、挂载与本机控制。日常网关转发保持运行。'):
-                self.call('disconnect', {}, lambda _: self.clear(), '正在断开管理连接')
+    def disconnect(self):
+        if self.info and not self.pending and self.confirm(
+                '断开管理员连接将关闭远程桌面、挂载与本机控制。日常网关转发保持运行。'):
+            self.call('disconnect', {}, lambda _: self.clear(), '正在断开管理连接')
+
+    def connect(self):
+        """Connect with the login entered on the connection settings page."""
+        if self.info or self.pending or self.pill is None:
             return
-        saved = self.w.store.profile('vps-login')
-        saved_endpoint = (saved['host'], saved['user'], saved['port']) if saved else None
-        ip, login, number = saved_endpoint or self.previous
-        host, user, port, password = edit(ip), edit(login), spin(number, 65535), edit(secret=True)
-        remember = QCheckBox('在此电脑记住登录信息')
-        remember.setChecked(saved is not None)
-
-        def endpoint():
-            return host.text().strip(), user.text().strip(), port.value()
-
-        def update_password_hint():
-            text = '留空使用已保存密码' if endpoint() == saved_endpoint else 'SSH 登录密码'
-            password.setPlaceholderText(text)
-
-        host.textChanged.connect(update_password_hint)
-        user.textChanged.connect(update_password_hint)
-        port.valueChanged.connect(update_password_hint)
-        update_password_hint()
-        if not form(self.w, '连接服务器', [('服务器地址', host), ('SSH 端口', port),
-                 ('管理员', user), ('登录密码', password), ('', remember)],
-                 '连接并检查', 'Ubuntu · root 或免密 sudo'):
-            return
-        login_endpoint = endpoint()
+        saved, saved_endpoint = self.saved_login()
+        login_endpoint = self.endpoint()
         if not all(login_endpoint):
+            self.focus_login()
             return self.w.message('请填写服务器地址和管理员用户名。')
-        secret = password.text() or (saved['password'] if login_endpoint == saved_endpoint else '')
+        secret = self.password.text() or (saved['password'] if login_endpoint == saved_endpoint else '')
         if not secret:
+            self.password.setFocus()
             return self.w.message('请输入 SSH 登录密码。')
         params = dict(host=login_endpoint[0], user=login_endpoint[1], port=login_endpoint[2], password=secret)
-        keep_login = remember.isChecked()
-        password.clear()
+        keep_login = self.remember.isChecked()
+        self.password.clear()
 
         def connected(data):
             self.previous = login_endpoint
@@ -364,6 +445,7 @@ class Management:
                 self.w.store.save_vps_login(params)
             elif login_endpoint == saved_endpoint:
                 self.w.store.save_vps_login(None)
+            self.password_hint()
             if 'account' not in self.custom:
                 self.draft.update(workspace=data['server']['username'] or 'workspace',
                                   hostname=data['server']['hostname'] if data['server']['username'] else '',
@@ -377,8 +459,6 @@ class Management:
             jobs = data['server'].get('activeJobs')
             if jobs:
                 self.call('resume', {'id': jobs[0]['jobId']}, self.accept, '正在跟进未完成的安装任务')
-            elif after:
-                after()
         self.call('connect', params, connected, '正在核验主机与开发环境')
 
     def accept(self, data):
@@ -395,13 +475,14 @@ class Management:
         self.failed = ''
         self.record('管理连接已断开')
         self.tick()
+        self.w.leave_server_pages()
 
     def refresh(self):
         if not self.pending:
             if self.info:
                 self.call('inspect', {}, self.accept, '正在检查服务器')
             else:
-                self.connect()
+                self.w.require_connection('检查服务器')
 
     def call(self, op, params, callback, title):
         if self.pending:
@@ -514,7 +595,7 @@ class Management:
         if self.pending:
             return
         if not self.info:
-            return self.connect(lambda: self.deploy(single))
+            return self.w.require_connection('部署')
         done = self.info['server']['statuses']
         selected = [single] if single else [k for k, r in self.rows.items()
                                             if r[0].isChecked() and (not done.get(k) or k in self.custom)]
@@ -566,7 +647,7 @@ class Management:
         if op == 'keys':
             return self.w.open_keys()
         if not self.info:
-            return self.connect()
+            return self.w.require_connection('执行维护操作')
         server = self.info['server']
         if op == 'bind':
             if not self.info['faithful']['healthy'] or not self.info['key']:

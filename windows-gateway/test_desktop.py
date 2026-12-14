@@ -199,11 +199,21 @@ class DesktopTests(unittest.TestCase):
         self.assertEqual(brand.text(), 'ClauBridge')
         self.assertGreaterEqual(brand.width(), brand.fontMetrics().horizontalAdvance(brand.text()))
         self.assertFalse(any('收入托盘' in item.text() for item in window.findChildren(QPushButton)))
+        window.message = Mock()
         for index, nav in enumerate(window.nav):
             nav.click()
             app.processEvents()
+            expected = 4 if index in (5, 6) else index
+            self.assertEqual(window.pages.currentIndex(), expected)
+            self.assertTrue(window.nav[expected].isChecked())
+        self.assertEqual(window.message.call_count, 2)
+        window.ops.info = dict(host='test.invalid', port=22, server=dict(osName='Ubuntu', statuses={}))
+        for index in (5, 6):
+            window.nav[index].click()
+            app.processEvents()
             self.assertEqual(window.pages.currentIndex(), index)
-            self.assertTrue(nav.isChecked())
+            self.assertTrue(window.nav[index].isChecked())
+        window.ops.info = {}
         window.close()
         app.processEvents()
         self.assertFalse(window.isVisible())

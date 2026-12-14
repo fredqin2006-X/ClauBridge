@@ -4,12 +4,12 @@ import sys
 import time
 import winreg
 
-from PySide6.QtCore import (Qt, QTimer, QSize, QRectF, QLockFile, QPropertyAnimation, QEasingCurve,
-    QAbstractAnimation, Signal)
+from PySide6.QtCore import (Qt, QTimer, QSize, QPoint, QPointF, QRect, QRectF, QLockFile, QEasingCurve,
+    QVariantAnimation, Signal)
 from PySide6.QtGui import (QColor, QFont, QIcon, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap)
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QDialog, QFileDialog,
-    QFrame, QGraphicsOpacityEffect, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMainWindow, QMenu,
+    QFrame, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMainWindow, QMenu,
     QMessageBox, QProgressBar, QPushButton, QSizePolicy, QSpinBox, QStackedWidget, QSystemTrayIcon,
     QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget, QToolTip)
 
@@ -22,8 +22,11 @@ from management import Management
 RUN = r'Software\Microsoft\Windows\CurrentVersion\Run'
 LEGACY_APP = 'SafeCodeGateway'
 NAV = [('layout-dashboard', '网关总览'), ('chart-column', '用量统计'), ('key-round', 'API 密钥'),
-       ('list-filter', '请求记录'), ('server', '服务器连接'),
+       ('list-filter', '请求记录'), ('server', '连接设置'),
        ('list-checks', '部署模式'), ('wrench', '维护模式')]
+SETTINGS = 4          # The only place where the administrator connection is configured.
+SERVER_PAGES = (5, 6)  # Deployment and maintenance require that connection.
+LOCKED = '#aab8bf'
 
 
 def logo():
@@ -76,6 +79,121 @@ def cell(obj, i, j, value, color=None):
     if color:
         it.setForeground(QColor(color))
     obj.setItem(i, j, it)
+
+
+class batched:
+    """Fill a table without re-measuring every ResizeToContents column after each cell.
+
+    With live resizing each setItem() costs about 1 ms, so a 50-row log stalled the UI for 300 ms.
+    """
+
+    def __init__(self, obj):
+        self.obj = obj
+
+    def __enter__(self):
+        header = self.obj.horizontalHeader()
+        self.modes = [header.sectionResizeMode(i) for i in range(header.count())]
+        for i, mode in enumerate(self.modes):
+            if mode == QHeaderView.ResizeToContents:
+                header.setSectionResizeMode(i, QHeaderView.Interactive)
+        self.obj.setUpdatesEnabled(False)
+        return self.obj
+
+    def __exit__(self, *_):
+        header = self.obj.horizontalHeader()
+        for i, mode in enumerate(self.modes):
+            if mode == QHeaderView.ResizeToContents:
+                header.setSectionResizeMode(i, mode)
+        self.obj.setUpdatesEnabled(True)
+
+
+def fill(obj, rows):
+    """Replace table contents only when they changed. rows: [[(text, color), ...], ...]."""
+    if getattr(obj, '_rows', None) == rows:
+        return
+    obj._rows = rows
+    with batched(obj):
+        obj.setRowCount(len(rows))
+        for i, values in enumerate(rows):
+            for j, (value, color) in enumerate(values):
+                cell(obj, i, j, value, color)
+
+
+class Pages(QStackedWidget):
+    """Stacked pages with a snapshot transition.
+
+    Both pages are rendered once into pixmaps and a light overlay cross-fades and slides them.
+    Nothing stays attached to the live widgets, so tables and hover effects keep repainting directly.
+    """
+
+    def __init__(self):
+        super().__init__()
+        self.cover = Transition(self)
+
+    def snapshot(self):
+        self.cover.finish()
+        page = self.currentWidget()
+        if page is None or not self.isVisible():
+            return None
+        if page.layout():
+            page.layout().activate()
+        root = self.window()
+        return root.grab(QRect(self.mapTo(root, QPoint(0, 0)), self.size()))
+
+    def play(self, old, forward):
+        new = self.snapshot()
+        if old is not None and new is not None:
+            self.cover.play(old, new, 1 if forward else -1)
+
+
+class Transition(QWidget):
+    DURATION = 230
+    DISTANCE = 22
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.setAttribute(Qt.WA_TransparentForMouseEvents)
+        self.setAttribute(Qt.WA_OpaquePaintEvent)
+        self.hide()
+        self.old = self.new = None
+        self.t = 1.0
+        self.direction = 1
+        self.animation = QVariantAnimation(self)
+        self.animation.setDuration(self.DURATION)
+        self.animation.setStartValue(0.0)
+        self.animation.setEndValue(1.0)
+        self.animation.setEasingCurve(QEasingCurve.OutCubic)
+        self.animation.valueChanged.connect(self.step)
+        self.animation.finished.connect(self.finish)
+
+    def play(self, old, new, direction):
+        self.old, self.new, self.direction, self.t = old, new, direction, 0.0
+        self.setGeometry(self.parentWidget().rect())
+        self.raise_()
+        self.show()
+        self.animation.start()
+
+    def step(self, value):
+        self.t = value
+        self.update()
+
+    def finish(self):
+        if self.animation.state() == QVariantAnimation.Running:
+            self.animation.stop()
+        self.hide()
+        self.old = self.new = None
+
+    def paintEvent(self, event):
+        if self.old is None:
+            return
+        with QPainter(self) as p:
+            p.setRenderHint(QPainter.SmoothPixmapTransform)
+            p.drawPixmap(0, 0, self.old)
+            # The old page fades out while drifting slightly away and the new one settles in.
+            p.fillRect(self.rect(), QColor(244, 248, 249, round(255 * min(1.0, self.t * 1.6))))
+            shift = self.DISTANCE * self.direction * (1 - self.t)
+            p.setOpacity(self.t)
+            p.drawPixmap(QPointF(0, shift), self.new)
 
 
 def when(stamp, fmt='%m-%d %H:%M'):
@@ -215,10 +333,11 @@ class Window(QMainWindow):
         row(rail, mark, brand, None, gap=10)
         rail.addSpacing(28)
         self.nav = []
+        self.locked = None
         for i, (name, title) in enumerate(NAV):
-            if i == 5:
+            if i == SETTINGS:
                 rail.addSpacing(12)
-                rail.addWidget(label('   服务器管理', 'small'))
+                rail.addWidget(label('   服务器管理', 'railGroup'))
                 rail.addSpacing(2)
             b = button('  ' + title, name, lambda n=i: self.select(n), 'nav')
             b.setCheckable(True)
@@ -243,12 +362,12 @@ class Window(QMainWindow):
         self.start_stop.setFixedHeight(34)
         self.ops = Management(self)
         row(content, self.title, None, self.note, button('', 'refresh-cw', self.refresh, 'icon', '刷新数据'),
-            self.start_stop, self.ops.link)
+            self.start_stop)
         self.alert = label('', 'warn', True)
         self.alert.hide()
         content.addWidget(self.alert)
         content.addWidget(rule())
-        self.pages = QStackedWidget()
+        self.pages = Pages()
         content.addWidget(self.pages, 1)
         for render in (self.home, self.usage, self.keys, self.logs, self.settings,
                        self.ops.deployment, self.ops.maintenance):
@@ -269,7 +388,7 @@ class Window(QMainWindow):
         self.timer.timeout.connect(self.tick)
         self.timer.start(1500)
         self.engine.start()
-        self.select(4)
+        self.select(SETTINGS)
 
     def home(self, layout):
         strip, top = card(gap=8, margin=16)
@@ -304,11 +423,14 @@ class Window(QMainWindow):
         body.addWidget(server_frame, 3)
         body.addWidget(quick_frame, 2)
         layout.addLayout(body, 4)
-        row(layout, label('最近请求', 'section'), None,
-            button('更多记录', action=lambda: self.select(3), style='action'))
+        recent_frame, recent = card(gap=6, margin=10)
+        line = row(recent, label('最近请求', 'section'), None,
+                   button('更多记录', action=lambda: self.select(3), style='action'))
+        line.setContentsMargins(6, 2, 0, 0)
         self.recent = self.log_table()
-        self.recent.setMinimumHeight(95)
-        layout.addWidget(self.recent, 3)
+        self.recent.setMinimumHeight(80)
+        recent.addWidget(self.recent, 1)
+        layout.addWidget(recent_frame, 3)
 
     @staticmethod
     def tile(title, symbol, detail, action):
@@ -391,13 +513,19 @@ class Window(QMainWindow):
         layout.addWidget(label('仅保留统计信息，未保存消息和工具内容。', 'small'))
 
     def settings(self, layout):
+        self.ops.connection(layout)
+        lower = box(vertical=False, gap=14)
         self.target = label('', 'value')
-        current, top = card(gap=8, margin=16)
-        row(top, label('当前 VPS', 'section'), None, self.target)
-        row(top, button('部署模式', 'list-checks', lambda: self.select(5), 'main'),
-            button('维护模式', 'wrench', lambda: self.select(6)), None)
-        layout.addWidget(current)
+        current, top = card(gap=10, margin=16)
+        row(top, label('网关转发目标', 'section'), None, self.target)
+        top.addWidget(label('在维护模式的“忠实代理 → 接入网关”中切换。管理连接不改变转发目标。', 'small', True))
+        top.addStretch()
+        row(top, button('部署模式', 'list-checks', lambda: self.select(5), 'soft'),
+            button('维护模式', 'wrench', lambda: self.select(6), 'soft'), None)
+        lower.addWidget(current, 3)
         windows, body = card(gap=9, margin=16)
+        lower.addWidget(windows, 2)
+        layout.addLayout(lower)
         body.addWidget(label('Windows', 'section'))
         self.auto = QCheckBox('登录 Windows 时启动并收入托盘')
         try:
@@ -412,7 +540,8 @@ class Window(QMainWindow):
             pass
         self.auto.toggled.connect(self.autorun)
         body.addWidget(self.auto)
-        layout.addWidget(windows)
+        body.addWidget(label('更换 EXE 位置后需重新设置此项。', 'small', True))
+        body.addStretch()
         layout.addStretch()
 
     def set_target(self, profile):
@@ -527,9 +656,12 @@ class Window(QMainWindow):
         if self.key_state == state:
             return
         self.key_state = state
-        obj = self.key_table
-        obj.setRowCount(0)
-        obj.setRowCount(len(keys))
+        with batched(self.key_table) as obj:
+            obj.setRowCount(0)
+            obj.setRowCount(len(keys))
+            self.key_rows(obj, keys)
+
+    def key_rows(self, obj, keys):
         for i, key in enumerate(keys):
             status = '已撤销' if key['revoked'] else '启用' if key['enabled'] else '已停用'
             cell(obj, i, 0, key['name'])
@@ -563,13 +695,13 @@ class Window(QMainWindow):
             else:
                 bar.hide()
                 info.setText('无数据')
-        self.usage_table.setRowCount(3)
-        for i, (period, since) in enumerate([('今天', midnight()), ('近 5 小时', time.time()-18000),
-                                             ('近 7 天', time.time()-604800)]):
+        rows = []
+        for period, since in [('今天', midnight()), ('近 5 小时', time.time()-18000),
+                              ('近 7 天', time.time()-604800)]:
             t = self.store.metrics(since, 3600)[0]
-            for j, value in enumerate([period, t['n'], t['ok'], f"{t['i']:,}", f"{t['o']:,}",
-                                       f"{t['c']:,}", f"{t['ms']/1000:.2f} s"]):
-                cell(self.usage_table, i, j, value)
+            rows.append([(value, None) for value in [period, t['n'], t['ok'], f"{t['i']:,}", f"{t['o']:,}",
+                                                      f"{t['c']:,}", f"{t['ms']/1000:.2f} s"]])
+        fill(self.usage_table, rows)
         keys = [k for k in self.store.keys() if k['enabled']]
         self.budgets.setText('   ·   '.join(f'{k["name"]}  {k["used"]} / {k["daily"] or "不限"}'
                                            for k in keys[:4]) or '没有启用的密钥')
@@ -585,9 +717,10 @@ class Window(QMainWindow):
         self.alert.setText(engine.detail)
         self.alert.setVisible(bool(engine.detail) and page < 5)
         self.start_stop.setVisible(page < 5)
-        self.ops.link.setVisible(page >= 5)
-        if page >= 5:
+        self.lock_nav()
+        if page >= SETTINGS:
             self.ops.tick()
+        if page >= 5:
             return
         name = self.profile.get('host', '未接入 VPS')
         self.target.setText(self.target.fontMetrics().elidedText(name, Qt.ElideMiddle, 286))
@@ -613,7 +746,7 @@ class Window(QMainWindow):
             start = end-(count-1)*step
             self.plot.load(start, step, count, self.store.metrics(start, step)[1])
             return self.update_usage()
-        if page == 4:
+        if page == SETTINGS:
             return
         totals, _, recent = self.store.metrics(midnight(), 3600)
         if page == 0:
@@ -623,13 +756,13 @@ class Window(QMainWindow):
             obj = self.history
             if self.filter.currentIndex():
                 recent = [r for r in recent if (200 <= r['code'] < 300) == (self.filter.currentIndex() == 1)]
-        obj.setRowCount(len(recent))
-        for i, r in enumerate(recent):
+        rows = []
+        for r in recent:
             code = r['code']
             values = [when(r['at'], '%m-%d %H:%M:%S'), r['name'], code or '处理中',
                       r['input'], r['output'], r['cache'], f"{r['ms']/1000:.2f} s"]
-            for j, v in enumerate(values):
-                cell(obj, i, j, v, (GREEN if code == 200 else RED) if j == 2 else None)
+            rows.append([(v, (GREEN if code == 200 else RED) if j == 2 else None) for j, v in enumerate(values)])
+        fill(obj, rows)
 
     def update_server(self, stats):
         address = f"{self.profile['host']}:{self.profile['port']}" if self.profile else '未接入 VPS'
@@ -658,30 +791,57 @@ class Window(QMainWindow):
         self.tick()
 
     def select(self, n):
-        self.title.setText('配置开发环境' if n == 5 else NAV[n][1])
-        for i, b in enumerate(self.nav):
-            b.setChecked(n == i)
-            b.setIcon(icon(NAV[i][0], GREEN if i == n else MUTED))
-        previous = self.pages.currentIndex()
-        self.pages.setCurrentIndex(n)
-        if n != previous:
-            self.fade_in(self.pages.widget(n))
-        self.tick()
+        if n in SERVER_PAGES and not self.ops.info:
+            return self.require_connection('进入' + NAV[n][1])
+        self.show_page(n)
 
-    def fade_in(self, page):
-        effect = getattr(page, '_fade', None)
-        if effect is None:
-            effect = QGraphicsOpacityEffect(page)
-            effect.setOpacity(1.0)
-            page.setGraphicsEffect(effect)
-            page._fade = effect
-        animation = QPropertyAnimation(effect, b'opacity', self)
-        animation.setDuration(170)
-        animation.setStartValue(0.0)
-        animation.setEndValue(1.0)
-        animation.setEasingCurve(QEasingCurve.OutCubic)
-        animation.start(QAbstractAnimation.DeleteWhenStopped)
-        self._page_animation = animation
+    def require_connection(self, action):
+        """Deployment and maintenance only work on a connected server. Send the user to the one
+        place where that connection is made instead of opening a page full of disabled controls."""
+        if self.isHidden():
+            self.restore()
+        self.show_page(SETTINGS)
+        self.ops.focus_login()
+        busy = (self.ops.pending or {}).get('op') == 'connect'
+        self.message(('服务器正在连接，请在连接完成后再' if busy else
+                      '尚未连接服务器。请先在“连接设置”中填写登录信息并连接，再') + action + '。')
+
+    def leave_server_pages(self):
+        if self.pages.currentIndex() in SERVER_PAGES:
+            self.show_page(SETTINGS)
+
+    def show_page(self, n):
+        previous = self.pages.currentIndex()
+        animate = n != previous and self.isVisible() and not self.isMinimized()
+        old = self.pages.snapshot() if animate else None
+        self.title.setText('配置开发环境' if n == 5 else NAV[n][1])
+        for b in self.nav:
+            b.setChecked(False)
+        self.nav[n].setChecked(True)
+        self.pages.setCurrentIndex(n)
+        self.paint_nav()
+        self.tick()
+        if animate:
+            self.pages.play(old, n > previous)
+
+    def paint_nav(self):
+        current = self.pages.currentIndex()
+        for i, b in enumerate(self.nav):
+            locked = i in SERVER_PAGES and bool(self.locked)
+            b.setIcon(icon(NAV[i][0], GREEN if i == current else LOCKED if locked else MUTED))
+
+    def lock_nav(self):
+        locked = not self.ops.info
+        if locked == self.locked:
+            return
+        self.locked = locked
+        for i in SERVER_PAGES:
+            b = self.nav[i]
+            b.setProperty('locked', locked)
+            b.setToolTip('需先在“连接设置”中连接服务器' if locked else '')
+            b.style().unpolish(b)
+            b.style().polish(b)
+        self.paint_nav()
 
     def message(self, text):
         QMessageBox.information(self, APP, text)
@@ -739,11 +899,21 @@ def self_check(app):
         window = Window(Store(Path(folder)))
         window.setAttribute(Qt.WA_DontShowOnScreen)
         window.show()
+        notes = []
+        window.message = notes.append
         for i in range(len(NAV)):
             window.select(i)
             app.processEvents()
-            if window.pages.currentIndex() != i or window.grab().isNull():
+            expected = SETTINGS if i in SERVER_PAGES else i
+            if window.pages.currentIndex() != expected or window.grab().isNull():
                 return 4
+            if i in SERVER_PAGES:
+                window.show_page(i)
+                app.processEvents()
+                if window.grab().isNull():
+                    return 4
+        if len(notes) != len(SERVER_PAGES):
+            return 4
         window.close()
         window.tray.hide()
         ops = window.ops
