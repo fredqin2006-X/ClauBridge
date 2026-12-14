@@ -236,7 +236,7 @@ class Connection:
         start = time.monotonic()
         # Select only non-secret OS statistics and the optional subscription snapshot.
         stats = json.loads(self.run('python3', '-c', '''
-import json,platform,shutil,pathlib
+import json,os,platform,shutil,pathlib
 base = pathlib.Path.home()/'.local/state/scfd-vps'
 mem = {l.split(':')[0]: int(l.split()[1]) for l in pathlib.Path('/proc/meminfo').read_text().splitlines()}
 disk = shutil.disk_usage(base)

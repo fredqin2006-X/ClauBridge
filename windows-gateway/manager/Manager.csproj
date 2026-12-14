@@ -5,7 +5,7 @@
     <AssemblyName>ClauBridgeManager</AssemblyName>
     <Product>ClauBridge</Product>
     <AssemblyTitle>ClauBridge Manager</AssemblyTitle>
-    <Version>1.0.1</Version>
+    <Version>1.0.2</Version>
     <UseWindowsForms>true</UseWindowsForms>
     <UseWPF>true</UseWPF>
     <NoWarn>$(NoWarn);WFO0003</NoWarn>

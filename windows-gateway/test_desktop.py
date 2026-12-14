@@ -1,17 +1,17 @@
 """Local Windows tests. No network beyond loopback and no saved user profile."""
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import closing, redirect_stdout
 from http.client import HTTPConnection
-from io import BytesIO
+from io import BytesIO, StringIO
 import json
 from pathlib import Path
 import tempfile
 import threading
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from app import QApplication, HERE, Window, Qt, QPushButton, QLabel, stylesheet
-from engine import Handler, Meter, Server, VpsChannels
+from engine import Connection, Handler, Meter, Server, VpsChannels
 from store import Store, quota
 
 
@@ -135,6 +135,31 @@ class DesktopTests(unittest.TestCase):
         self.assertEqual(quota(raw, 1100), {'five_hour': (17.5, 1400, 1000, False)})
         self.assertTrue(quota(raw, 1450)['five_hour'][3])
         self.assertEqual(quota('truncated'), {})
+
+    def test_vps_inspection_executes_remote_statistics_script(self):
+        (self.root / '.local/state/scfd-vps').mkdir(parents=True)
+        proc = {
+            '/proc/meminfo': 'MemTotal: 1024 kB\nMemAvailable: 512 kB\n',
+            '/proc/uptime': '123.0 0.0\n',
+        }
+
+        def run(*argv):
+            if argv[:2] == ('python3', '-IB'):
+                return 'ok'
+            self.assertEqual(argv[:2], ('python3', '-c'))
+            output = StringIO()
+            with patch.object(Path, 'home', return_value=self.root), \
+                    patch.object(Path, 'read_text', autospec=True,
+                                 side_effect=lambda path: proc[path.as_posix()]), \
+                    patch('os.getloadavg', return_value=(0.5, 0.0, 0.0), create=True), \
+                    redirect_stdout(output):
+                exec(argv[2], {})
+            return output.getvalue()
+
+        stats = Connection.inspect(Mock(run=run))
+        self.assertEqual(stats['load'], 0.5)
+        self.assertEqual(stats['uptime'], 123)
+        self.assertEqual(list(stats['health'].values()), ['healthy'])
 
     def test_http(self):
         key = self.store.issue('http', 1)
