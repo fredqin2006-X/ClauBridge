@@ -8,6 +8,7 @@ from PySide6.QtCore import Qt, QProcess, QTimer, QSettings
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QFormLayout, QFrame, QGridLayout, QLineEdit,
     QMessageBox, QProgressBar, QScrollArea, QSpinBox, QWidget, QPlainTextEdit)
 from controls import HERE, GREEN, MUTED, RED, box, button, icon, label, row, rule
+from subscription import AUTH, WorkspaceRead
 
 
 OPS = HERE / ('ops' if getattr(sys, 'frozen', False) else 'build/manager') / 'ClauBridgeManager.exe'
@@ -111,6 +112,7 @@ class Management:
         self.process.finished.connect(self.finished)
         self.process.errorOccurred.connect(self.problem)
         self.pending = self.callback = None
+        self.auto_pending = False
         self.info = {}
         self.draft = dict(workspace='workspace', hostname='', workPassword='', region='us_la', slots=2)
         active = window.profile
@@ -144,6 +146,9 @@ class Management:
         self.port, self.password = spin(number, 65535), edit(secret=True)
         self.remember = QCheckBox('在此电脑记住登录信息')
         self.remember.setChecked(saved is not None)
+        self.auto_connect = QCheckBox('启动应用时自动连接 VPS')
+        self.auto_connect.setToolTip('使用已记住的管理员登录信息，不切换网关转发目标')
+        self.auto_connect.clicked.connect(self.save_auto_connect)
         grid = QGridLayout()
         grid.setHorizontalSpacing(16)
         grid.setVerticalSpacing(12)
@@ -178,8 +183,18 @@ class Management:
         return saved, ((saved['host'], saved['user'], saved['port']) if saved else None)
 
     def password_hint(self):
-        same = self.endpoint() == self.saved_login()[1]
+        saved, endpoint = self.saved_login()
+        same = self.endpoint() == endpoint
         self.password.setPlaceholderText('留空使用已保存密码' if same else 'SSH 登录密码')
+        self.auto_connect.setEnabled(same)
+        self.auto_connect.setChecked(same and saved.get('autoConnect') is True)
+
+    def save_auto_connect(self, enabled):
+        saved, endpoint = self.saved_login()
+        if self.endpoint() == endpoint:
+            saved['autoConnect'] = enabled
+            self.w.store.save_vps_login(saved)
+        self.password_hint()
 
     def focus_login(self):
         if self.pill is None or self.info:
@@ -422,12 +437,15 @@ class Management:
                 '断开管理员连接将关闭远程桌面、挂载与本机控制。日常网关转发保持运行。'):
             self.call('disconnect', {}, lambda _: self.clear(), '正在断开管理连接')
 
-    def connect(self):
+    def connect(self, *, automatic=False):
         """Connect with the login entered on the connection settings page."""
         if self.info or self.pending or self.pill is None:
             return
         saved, saved_endpoint = self.saved_login()
         login_endpoint = self.endpoint()
+        if automatic and (login_endpoint != saved_endpoint or not saved.get('autoConnect')
+                          or not saved.get('password') or self.password.text()):
+            return
         if not all(login_endpoint):
             self.focus_login()
             return self.w.message('请填写服务器地址和管理员用户名。')
@@ -438,12 +456,14 @@ class Management:
         params = dict(host=login_endpoint[0], user=login_endpoint[1], port=login_endpoint[2], password=secret)
         keep_login = self.remember.isChecked()
         self.password.clear()
+        self.auto_pending = automatic
 
         def connected(data):
+            self.auto_pending = False
             self.previous = login_endpoint
-            if keep_login:
-                self.w.store.save_vps_login(params)
-            elif login_endpoint == saved_endpoint:
+            if keep_login and not automatic:
+                self.w.store.save_vps_login(dict(params, autoConnect=True) if self.auto_connect.isChecked() else params)
+            elif not keep_login and login_endpoint == saved_endpoint:
                 self.w.store.save_vps_login(None)
             self.password_hint()
             if 'account' not in self.custom:
@@ -515,6 +535,8 @@ class Management:
                 host = reply['trust']
                 if host.get('previousFingerprint'):
                     self.fail('主机指纹发生变化，已停止连接。请核对服务器身份。')
+                elif self.auto_pending:
+                    self.fail('请手动连接并核对 SSH 主机指纹。')
                 elif self.confirm(f"首次连接 {host['host']}:{host['port']}\n请与服务器控制台核对 SSH 指纹。\n\n{host['fingerprint']}\n\n确认信任此主机并登录。"):
                     payload['trust'] = host['fingerprint']
                     self.call('connect', payload, callback, '正在连接已确认的主机')
@@ -547,7 +569,9 @@ class Management:
         self.pending = self.callback = None
         self.record('操作失败   ·   ' + message[:54])
         self.tick()
-        self.w.message(message)
+        if not self.auto_pending:
+            self.w.message(message)
+        self.auto_pending = False
 
     def shutdown(self):
         if self.pending:
@@ -637,7 +661,16 @@ class Management:
             if self.queue:
                 self.next_step()
             elif key == 'faithful':
-                self.record('忠实代理已部署   ·   请在 VPS 终端完成 Claude 授权，再到维护模式接入网关')
+                self.record('忠实代理已部署')
+                def checked(result):
+                    if self.info is not data or self.status != '忠实代理已部署':
+                        return
+                    if result.get('authorized') is False:
+                        self.record('忠实代理已部署   ·   请在 VPS 终端完成 Claude 授权，再到维护模式接入网关')
+                    elif result.get('authorized') is not True:
+                        self.record('忠实代理已部署   ·   未能确认 Claude 授权状态')
+                    self.tick()
+                WorkspaceRead(self.w, self.workspace_profile(data), AUTH, checked)
         self.call('deploy', dict(step=key, confirmed=True, **{k: self.draft[k] for k in fields}),
                   complete, title + f'   ·   剩余 {len(self.queue)} 项')
 
@@ -683,13 +716,16 @@ class Management:
         if op == 'terminal':
             return self.call(op, {}, lambda _: None, '正在连接 SSH 终端')
 
+    @staticmethod
+    def workspace_profile(data):
+        return dict(kind='vps', host=data['host'], user=data['server']['username'],
+                    port=data['port'], known=data['known'], key=data['key'], pin=data['fingerprint'])
+
     def bind(self, data):
         self.accept(data)
         if not data['faithful']['healthy'] or not data['key']:
             return self.w.message('目标服务未就绪，保留当前转发目标。')
-        self.w.set_target(dict(kind='vps', host=data['host'], user=data['server']['username'],
-                               port=data['port'], known=data['known'], key=data['key'],
-                               pin=data['fingerprint'], snapshot=''))
+        self.w.set_target(self.workspace_profile(data))
 
     def service(self):
         info = self.info['faithful']

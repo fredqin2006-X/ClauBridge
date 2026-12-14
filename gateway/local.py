@@ -1,14 +1,23 @@
 """Windows loopback relay. The outbound port is the local end of a private tunnel."""
 import argparse
+import gzip
 from http.client import HTTPConnection, HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from io import BytesIO
 import json
+import re
 import select
 import socket
 import sys
 import threading
+import zlib
 
+import continuity
 import wire
+
+
+class BodyTooLarge(ValueError):
+    pass
 
 
 class LocalHandler(BaseHTTPRequestHandler):
@@ -46,6 +55,53 @@ class LocalHandler(BaseHTTPRequestHandler):
             except OSError:
                 pass
 
+    def read_body(self):
+        lengths = self.headers.get_all('Content-Length', [])
+        transfer = [item.strip().lower() for item in self.headers.get_all('Transfer-Encoding', [])]
+        encoding = [item.strip().lower() for item in self.headers.get_all('Content-Encoding', [])]
+        if encoding not in ([], ['identity'], ['gzip']):
+            raise wire.InputError('Unsupported Content-Encoding')
+        if transfer == ['chunked'] and not lengths and self.request_version == 'HTTP/1.1':
+            raw = self.read_chunks()
+        elif not transfer and len(lengths) == 1 and re.fullmatch(r'[0-9]{1,20}', lengths[0]):
+            size = int(lengths[0])
+            if size > wire.MAX_BODY:
+                raise BodyTooLarge()
+            raw = self.rfile.read(size)
+            if len(raw) != size:
+                raise ValueError()
+        else:
+            raise wire.InputError('Expected one Content-Length or chunked transfer encoding')
+        if encoding == ['gzip']:
+            with gzip.GzipFile(fileobj=BytesIO(raw)) as source:
+                raw = source.read(wire.MAX_BODY + 1)
+            if len(raw) > wire.MAX_BODY:
+                raise BodyTooLarge()
+        return raw
+
+    def read_chunks(self):
+        chunks = bytearray()
+        framing = 0
+        while True:
+            line = self.rfile.readline(1025)
+            framing += len(line) + 2
+            if framing > 1024 * 1024:
+                raise BodyTooLarge()
+            size = re.fullmatch(rb'([a-fA-F0-9]{1,16})\r\n', line)
+            if not size:
+                raise wire.InputError('Invalid or unsupported chunk header')
+            length = int(size[1], 16)
+            if length + len(chunks) > wire.MAX_BODY:
+                raise BodyTooLarge()
+            if length == 0:
+                if self.rfile.read(2) != b'\r\n':
+                    raise wire.InputError('Request trailers are unsupported')
+                return chunks
+            chunk = self.rfile.read(length)
+            if len(chunk) != length or self.rfile.read(2) != b'\r\n':
+                raise wire.InputError('Incomplete chunked request')
+            chunks.extend(chunk)
+
     def handle_api(self):
         if not wire.authenticated(self.headers, self.server.local_key, allow_api_key=True):
             return self.error(401, 'Invalid local credential')
@@ -53,25 +109,24 @@ class LocalHandler(BaseHTTPRequestHandler):
         headers = {'Authorization': 'Bearer ' + self.server.service_key}
         payload = None
         streaming = False
+        turn = None
         if self.command == 'POST' and path in ('/v1/messages', '/v1/messages/count_tokens'):
             try:
-                lengths = self.headers.get_all('Content-Length', [])
-                if len(lengths) != 1 or 'Transfer-Encoding' in self.headers or 'Content-Encoding' in self.headers:
-                    raise ValueError()
-                length = int(lengths[0])
-                if not 0 < length <= wire.MAX_BODY:
-                    return self.error(413, 'Request outside size limit')
-                raw = self.rfile.read(length)
-                if len(raw) != length:
-                    raise ValueError()
-                data = json.loads(raw)
+                data = json.loads(self.read_body())
                 counting = path.endswith('/count_tokens')
                 review = wire.auto_review(data) if not counting and getattr(self.server, 'vps', False) else None
-                request = review or wire.project(data, self.server.with_tools, counting=counting)
+                if not counting and not review and data.get('stop_sequences') == ['</block>']:
+                    raise wire.InputError('Unsupported auto-review request format')
+                sid = None if counting else wire.session_id(self.headers, data)
+                if not review and (sid or counting):
+                    client = getattr(self, 'client_scope', b'')
+                    key = continuity.digest(self.server.service_key + ':' + client.hex() + ':' + sid) if sid else None
+                    turn = self.server.sessions.turn(key)
+                    data = turn.unwrap(data, counting)
+                request = review or wire.project(data, self.server.with_tools, counting=counting, continuity=turn)
                 if counting:
                     from faithful_desktop import estimate_tokens
                     return self.reply(200, {'input_tokens': estimate_tokens(request)})
-                sid = wire.session_id(self.headers, data)
                 if review:
                     if not sid:
                         raise ValueError('Session UUID required for review')
@@ -86,7 +141,13 @@ class LocalHandler(BaseHTTPRequestHandler):
                 headers['Content-Type'] = 'application/json'
                 payload = json.dumps(request, ensure_ascii=False, allow_nan=False).encode()
                 streaming = request.get('stream', False)
-            except (KeyError, TypeError, ValueError, AttributeError, RecursionError):
+            except BodyTooLarge:
+                return self.error(413, 'Request outside size limit')
+            except continuity.Conflict as exc:
+                return self.error(409, str(exc))
+            except wire.InputError as exc:
+                return self.error(400, str(exc))
+            except (KeyError, TypeError, ValueError, AttributeError, RecursionError, EOFError, OSError, zlib.error):
                 return self.error(400, 'Invalid or unsupported input for the configured mode')
         elif self.command != 'GET' or path != '/v1/models':
             return self.error(404, 'Unknown endpoint')
@@ -104,6 +165,7 @@ class LocalHandler(BaseHTTPRequestHandler):
                 watcher.start()
             with connection.getresponse() as response:
                 sent = True
+                record = continuity.Response(turn, streaming) if turn and response.status == 200 else None
                 self.send_response(response.status)
                 self.send_header('Content-Type', response.getheader('Content-Type', 'application/json'))
                 self.send_header('Cache-Control', 'no-store')
@@ -111,6 +173,10 @@ class LocalHandler(BaseHTTPRequestHandler):
                 self.end_headers()
                 while chunk := response.read1(65536):
                     self.wfile.write(chunk)
+                    if record:
+                        record.receive(chunk)
+                if record and response.length in (None, 0):
+                    record.finish()
         except (OSError, HTTPException):
             if not sent:
                 self.error(502, 'Private backend unavailable')
@@ -134,6 +200,7 @@ def local_server(port, tunnel_port, local_key, service_key, *, with_tools=False)
         sys.path.insert(0, str(wire.REMOTE))
     server = ThreadingHTTPServer(('127.0.0.1', port), LocalHandler)
     server.local_key = local_key
+    server.sessions = continuity.Sessions()
     server.service_key = service_key
     server.tunnel_port = tunnel_port
     server.with_tools = with_tools

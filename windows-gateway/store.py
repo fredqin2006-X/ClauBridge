@@ -7,6 +7,7 @@ from pathlib import Path
 import secrets
 import sqlite3
 import time
+import pywintypes
 import win32crypt
 
 
@@ -46,13 +47,20 @@ class Store:
                     input INTEGER, output INTEGER, cache INTEGER);
                 CREATE INDEX IF NOT EXISTS recent ON log(at);
                 CREATE INDEX IF NOT EXISTS by_key ON log(kid, at);
+                CREATE TABLE IF NOT EXISTS continuity (scope BLOB PRIMARY KEY, proof BLOB NOT NULL);
             """)
-            if not db.execute("SELECT 1 FROM keys").fetchone():
-                legacy = folder / 'client.key'
-                key = legacy.read_text(encoding='ascii').strip() if legacy.exists() else secrets.token_urlsafe(32)
-                if len(key) != 43 or not key.isascii():
-                    raise ValueError('client.key 格式异常')
-                self._insert(db, 'CC Switch' if legacy.exists() else '默认密钥', key, 0)
+            db.execute("BEGIN IMMEDIATE")
+            if db.execute("PRAGMA user_version").fetchone()[0] == 0:
+                # An empty key list after first use is intentional, even with a legacy client.key.
+                if not db.execute("SELECT 1 FROM keys").fetchone():
+                    legacy = folder / 'client.key'
+                    key = legacy.read_text(encoding='ascii').strip() if legacy.exists() else secrets.token_urlsafe(32)
+                    if len(key) != 43 or not key.isascii():
+                        raise ValueError('client.key 格式异常')
+                    self._insert(db, 'CC Switch' if legacy.exists() else '默认密钥', key, 0)
+                db.execute("PRAGMA user_version=1")
+            db.execute("UPDATE log SET kid=NULL WHERE kid IN (SELECT id FROM keys WHERE secret IS NULL)")
+            db.execute("DELETE FROM keys WHERE secret IS NULL")
 
     @contextmanager
     def db(self):
@@ -66,6 +74,24 @@ class Store:
         with self.db() as db:
             db.execute("INSERT OR REPLACE INTO config VALUES('ssh',?)", (seal(json.dumps(profile)),))
 
+    def read_continuity(self, scope):
+        try:
+            with self.db() as db:
+                row = db.execute('SELECT proof FROM continuity WHERE scope=?', (scope,)).fetchone()
+            return open_secret(row[0]) if row else None
+        except (sqlite3.Error, pywintypes.error, UnicodeError):
+            return None
+
+    def save_continuity(self, scope, proof):
+        # This cache is optional. Its failure must not interrupt an accepted turn.
+        try:
+            with self.db() as db:
+                db.execute('INSERT OR REPLACE INTO continuity VALUES(?,?)', (scope, seal(proof)))
+                db.execute('DELETE FROM continuity WHERE rowid IN '
+                           '(SELECT rowid FROM continuity ORDER BY rowid DESC LIMIT -1 OFFSET 256)')
+        except (sqlite3.Error, pywintypes.error):
+            pass
+
     def profile(self, name='ssh'):
         with self.db() as db:
             row = db.execute("SELECT data FROM config WHERE name=?", (name,)).fetchone()
@@ -73,13 +99,6 @@ class Store:
                 profile = json.loads(open_secret(row[0]))
                 if name != 'ssh' or (profile.get('kind') == 'vps' and profile.get('key')):
                     return profile
-
-    def snapshot_path(self):
-        return self.profile('quota-snapshot') or (self.profile() or {}).get('snapshot', '')
-
-    def save_snapshot(self, path):
-        with self.db() as db:
-            db.execute("INSERT OR REPLACE INTO config VALUES('quota-snapshot',?)", (seal(json.dumps(path)),))
 
     def save_vps_login(self, profile):
         with self.db() as db:
@@ -110,7 +129,9 @@ class Store:
 
     def revoke(self, kid):
         with self.db() as db:
-            db.execute("UPDATE keys SET secret=NULL,hash=NULL,enabled=0 WHERE id=?", (kid,))
+            # SQLite can reuse the last rowid. Never charge a replacement key for old requests.
+            db.execute("UPDATE log SET kid=NULL WHERE kid=?", (kid,))
+            db.execute("DELETE FROM keys WHERE id=?", (kid,))
 
     def secret(self, kid):
         with self.db() as db:
@@ -120,10 +141,10 @@ class Store:
     def keys(self):
         with self.db() as db:
             return db.execute("""SELECT k.id,k.name,k.hint,k.enabled,k.daily,k.created,
-                                 k.secret IS NULL revoked, max(l.at) last,
+                                 max(l.at) last,
                                  count(CASE WHEN l.at>=? THEN 1 END) used
                                  FROM keys k LEFT JOIN log l ON k.id=l.kid GROUP BY k.id
-                                 ORDER BY revoked, k.id DESC""", (midnight(),)).fetchall()
+                                 ORDER BY k.id DESC""", (midnight(),)).fetchall()
 
     def admit(self, token, charge=True):
         if not token or len(token) != 43:
@@ -161,26 +182,6 @@ class Store:
                                    FROM log WHERE at>=?""", (since,)).fetchone()
             bars = db.execute("""SELECT cast((at-?)/? AS INTEGER),count(*),sum(code>=400)
                                  FROM log WHERE at>=? GROUP BY 1""", (since, width, since)).fetchall()
-            recent = db.execute("""SELECT k.name,l.* FROM log l JOIN keys k ON k.id=l.kid
+            recent = db.execute("""SELECT coalesce(k.name,'已删除密钥') name,l.* FROM log l LEFT JOIN keys k ON k.id=l.kid
                                    ORDER BY l.id DESC LIMIT 50""").fetchall()
         return totals, bars, recent
-
-
-def quota(raw, now=None):
-    now = now or time.time()
-    result = {}
-    try:
-        data = json.loads(raw)
-        sample = int(data['sampled_at'])
-        if data.get('state') not in ('available', 'stale') or not 0 < sample <= now + 60:
-            return {}
-        for key in ('five_hour', 'seven_day'):
-            window = data['windows'].get(key, {})
-            used = window.get('used')
-            reset = window.get('resets_at')
-            if type(used) in (float, int) and 0 <= used <= 100:
-                stale = data['state'] == 'stale' or now - sample > 600 or (reset and reset < now)
-                result[key] = (used, reset, sample, bool(stale))
-    except (ValueError, TypeError, AttributeError, KeyError, OverflowError):
-        return {}
-    return result

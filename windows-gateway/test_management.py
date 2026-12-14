@@ -6,6 +6,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import Mock, patch
 
@@ -134,6 +135,108 @@ class ManagementTests(unittest.TestCase):
         self.assertEqual((op, payload), ('connect', login))
         connected(snapshot)
         self.assertIsNone(Store(self.root).profile('vps-login'))
+        self.assertFalse(ops.auto_connect.isEnabled())
+
+    def test_auto_connect_uses_only_remembered_endpoint(self):
+        self.assertFalse(self.window().ops.auto_connect.isEnabled())
+        login = dict(host='server.invalid', user='operator', port=2222, password='test')
+        self.store.save_vps_login(login)
+        with patch('management.Management.call') as call:
+            ops = self.window().ops
+            call.assert_not_called()
+            ops.auto_connect.click()
+            self.assertTrue(Store(self.root).profile('vps-login')['autoConnect'])
+            ops = self.window().ops
+            op, payload, connected, _ = call.call_args.args
+            self.assertEqual((op, payload), ('connect', login))
+            self.assertTrue(ops.auto_pending)
+            connected(dict(host=login['host'], port=login['port'], faithful=dict(slots=2),
+                           server=dict(username='workspace', hostname='test', osName='Ubuntu')))
+            self.assertFalse(ops.auto_pending)
+            self.assertIsNone(self.store.profile())
+            ops.auto_connect.click()
+            call.reset_mock()
+            ops = self.window().ops
+            call.assert_not_called()
+            ops.auto_connect.click()
+            ops.host.setText('other.invalid')
+            self.assertFalse(ops.auto_connect.isChecked())
+            ops.connect(automatic=True)
+            call.assert_not_called()
+
+    def test_auto_connect_never_confirms_new_fingerprint(self):
+        self.store.save_vps_login(dict(host='server.invalid', user='operator', port=22,
+                                       password='test', autoConnect=True))
+        with patch('management.Management.call'):
+            w = self.window()
+        ops = w.ops
+        ops.pending = {'op': 'connect'}
+        with patch.object(ops, 'process') as process:
+            process.canReadLine.side_effect = [True, False]
+            process.readLine.return_value = b'{"trust":{"fingerprint":"unverified"}}'
+            ops.read()
+        ops.confirm.assert_not_called()
+        w.message.assert_not_called()
+        self.assertFalse(ops.auto_pending)
+        self.assertIn('指纹', ops.status)
+        self.assertFalse(ops.info)
+
+    def test_deployment_checks_managed_workspace_authorization(self):
+        w = self.window()
+        w.profile = dict(host='forward.invalid')
+        ops = w.ops
+        data = dict(host='manager.invalid', port=2222, key='key', known='known', fingerprint='pin',
+                    server=dict(username='workspace', osName='test', statuses={'faithful': True}))
+        ops.call = lambda op, params, complete, title: complete(data)
+        with patch('management.WorkspaceRead') as read:
+            for auth, expected in [(True, '忠实代理已部署'), (False, '请在 VPS 终端'), (None, '未能确认')]:
+                ops.queue = ['faithful']
+                ops.next_step()
+                _, profile, _, done = read.call_args.args
+                self.assertEqual((profile['host'], profile['user']), ('manager.invalid', 'workspace'))
+                done({'authorized': auth})
+                if auth:
+                    self.assertEqual(ops.status, expected)
+                else:
+                    self.assertIn(expected, ops.status)
+            ops.queue = ['faithful']
+            ops.next_step()
+            ops.clear()
+            read.call_args.args[-1]({'authorized': False})
+            self.assertIn('已断开', ops.status)
+
+    def test_quota_updates_on_visible_page_only(self):
+        w = self.window()
+        w.profile = dict(host='forward.invalid', snapshot='legacy.json')
+        with patch('app.WorkspaceRead') as read:
+            w.select(1)
+            w.tick()
+            read.assert_called_once()
+            done = read.call_args.args[-1]
+            done(dict(sample=int(time.time()), windows={'five_hour': [0, None], 'seven_day': [5, None]}))
+            w.tick()
+            self.assertIn('已用 0%', w.quotas[0][0].text())
+            self.assertEqual(w.quotas[1][1].value(), 5)
+            read.assert_called_once()
+            w.quota_refresh.click()
+            self.assertEqual(read.call_count, 2)
+            old = read.call_args.args[-1]
+            w.profile = dict(host='other.invalid')
+            w.reset_quota()
+            old({'error': 'login'})
+            self.assertEqual(w.quota_data, {})
+            w.hide()
+            w.tick()
+            self.assertEqual(read.call_count, 2)
+            w.show()
+            w.tick()
+            self.assertEqual(read.call_count, 3)
+            read.call_args.args[-1]({'error': 'limited', 'retry': 120})
+            w.refresh()
+            self.assertEqual(read.call_count, 3)
+            self.assertIn('受限', w.source.text())
+            self.assertFalse(w.quota_refresh.isEnabled())
+            self.assertTrue(w.quotas[1][1].isHidden())
 
     def test_deploy_queue(self):
         w = self.window()

@@ -11,6 +11,7 @@ from zipfile import ZipFile
 from app import APP, QApplication, HERE, ICONS, NAV, logo
 from build_remote import stage
 from management import STEPS
+from release_tests import SUITES
 
 os.chdir(HERE)
 app = QApplication(['build', '-platform', 'offscreen'])
@@ -46,6 +47,9 @@ with tempfile.TemporaryDirectory(prefix='claubridge-', dir=dist) as work:
     ops = tmp / 'manager'
     subprocess.run([os.environ.get('DOTNET', 'dotnet'), 'publish', 'manager/Manager.csproj', '-c', 'Release',
                     '-o', str(ops), '-p:NuGetAudit=false', '-p:RuntimeFrameworkVersion=10.0.15'], check=True)
+    for suite in SUITES:
+        subprocess.run([sys.executable, '-B', '-X', 'utf8', 'release_tests.py', suite], check=True,
+                       env={**os.environ, 'SCFD_TEST_OPS': str(ops / 'ClauBridgeManager.exe')})
     subprocess.run([*args, '--distpath', str(tmp), str(HERE / 'app.py')], check=True)
     # Keep the self-contained .NET runtime together and out of PyInstaller's DLL processing.
     packaged_ops = tmp / APP / '_internal' / 'ops'

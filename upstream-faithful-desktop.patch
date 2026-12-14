@@ -12,7 +12,7 @@ index 02fb9d9..0ad00de 100644
              reply = None
          with closing(sqlite3.connect(self.path)) as db, db:
 diff --git a/src/SafeCode.Core/Remote/faithful_desktop.py b/src/SafeCode.Core/Remote/faithful_desktop.py
-index a4d50f8..281a788 100644
+index a4d50f8..40140d1 100644
 --- a/src/SafeCode.Core/Remote/faithful_desktop.py
 +++ b/src/SafeCode.Core/Remote/faithful_desktop.py
 @@ -218,8 +218,7 @@ class FaithfulMessagesStream:
@@ -33,7 +33,19 @@ index a4d50f8..281a788 100644
          self.exited = False
          self.exit_code = None
          self.stderr_tail = ''
-@@ -674,6 +674,7 @@ class FaithfulBackend:
+@@ -394,7 +394,10 @@ class BridgeHandler(socketserver.StreamRequestHandler):
+         except (OSError, ValueError):
+             pass
+         finally:
+-            conn.closed = True
++            # The peer can exit after write() but before send() flushes. Keep
++            # StreamRequestHandler.finish() from closing wfile mid-send.
++            with conn.lock:
++                conn.closed = True
+             turn = conn.turn
+             if turn is not None:
+                 with turn.lock:
+@@ -674,6 +677,7 @@ class FaithfulBackend:
          try:
              if results:
                  turn = conversation.turn
@@ -41,7 +53,7 @@ index a4d50f8..281a788 100644
                  self.submit_results(turn, supplied)
              else:
                  turn = self._spawn(manager, conversation, data, stream)
-@@ -684,6 +685,12 @@ class FaithfulBackend:
+@@ -684,6 +688,12 @@ class FaithfulBackend:
                  last_exchange = [messages[-1], {'role': 'assistant', 'content': response['content']}]
                  manager.history.save(conversation, dg.history_signature(last_exchange, scope), request_id, response)
              return response
@@ -54,7 +66,7 @@ index a4d50f8..281a788 100644
          except Exception:
              conversation.close()
              raise
-@@ -785,6 +792,7 @@ class FaithfulBackend:
+@@ -785,6 +795,7 @@ class FaithfulBackend:
  
      def _drive(self, manager, conversation, turn, data, stream, requested_model):
          turn.stream = dg.StreamMessage()
@@ -62,7 +74,7 @@ index a4d50f8..281a788 100644
          deadline = time.monotonic() + TURN_TIMEOUT
          dispatch_ms = int(time.time() * 1000)
          meter = self.open_live_usage() if self.open_live_usage is not None else None
-@@ -797,6 +805,9 @@ class FaithfulBackend:
+@@ -797,6 +808,9 @@ class FaithfulBackend:
          provider_status = None
          stop = 'end_turn'
          content = []
@@ -72,7 +84,7 @@ index a4d50f8..281a788 100644
          while True:
              if stream is not None and stream.send_events and stream.disconnected():
                  raise ConnectionAbortedError('桌面客户端已断开，本轮忠实代理已停止。')
-@@ -816,8 +827,10 @@ class FaithfulBackend:
+@@ -816,8 +830,10 @@ class FaithfulBackend:
                      raise dg.GatewayError('VPS 上的 Claude Code 未完整返回本批工具调用。', 502)
                  raise dg.GatewayError('等待 VPS 上的 Claude Code 响应超时。', 504)
              try:
@@ -84,7 +96,7 @@ index a4d50f8..281a788 100644
                  continue
              op = event.get('op')
              if op == 'event':
-@@ -827,9 +840,16 @@ class FaithfulBackend:
+@@ -827,9 +843,16 @@ class FaithfulBackend:
                  kind = line.get('type')
                  if kind == 'stream_event':
                      native = line.get('event', {})
@@ -101,7 +113,7 @@ index a4d50f8..281a788 100644
                          turn.message_id = message.get('id')
                          turn.usage_model = message.get('model')
                          turn.usage = message.get('usage', {}).copy()
-@@ -853,7 +873,15 @@ class FaithfulBackend:
+@@ -853,7 +876,15 @@ class FaithfulBackend:
                                  provider_status = dg.anthropic_error(line, block.get('text')) or provider_status
                          continue
                      message = line.get('message', {})
@@ -118,7 +130,7 @@ index a4d50f8..281a788 100644
                      if turn.message_id != message.get('id'):
                          turn.usage = {}
                          turn.message_id = message.get('id')
-@@ -864,6 +892,12 @@ class FaithfulBackend:
+@@ -864,6 +895,12 @@ class FaithfulBackend:
                              turn.usage[key] = value
                      manager.count_usage({'id': turn.message_id, 'usage': turn.usage, 'model': message.get('model')},
                                          turn.turn_id)
@@ -131,7 +143,7 @@ index a4d50f8..281a788 100644
                  elif kind == 'result':
                      manager.record_result(turn.turn_id, line.get('usage', {}))
                      if line.get('is_error'):
-@@ -874,6 +908,8 @@ class FaithfulBackend:
+@@ -874,6 +911,8 @@ class FaithfulBackend:
                              content = turn.stream.partial()
                          else:
                              raise dg.GatewayError('VPS 上的 Claude Code 未能完成模型请求。', status or 502)
@@ -140,7 +152,7 @@ index a4d50f8..281a788 100644
                      stop = 'max_tokens' if truncated else 'end_turn'
                      if not truncated:
                          content = turn.stream.partial() or content
-@@ -881,20 +917,20 @@ class FaithfulBackend:
+@@ -881,20 +920,20 @@ class FaithfulBackend:
              elif op == 'exit':
                  if (event.get('code') != 0) and not truncated:
                      raise dg.GatewayError('VPS 上的 Claude Code 异常退出，请检查其运行状态。', 502)
@@ -168,7 +180,7 @@ index a4d50f8..281a788 100644
                      stop = 'tool_use'
                      break
          if not content and stop not in ('max_tokens', 'tool_use'):
-@@ -936,4 +972,4 @@ class FaithfulBackend:
+@@ -936,4 +975,4 @@ class FaithfulBackend:
                  call = turn.pending.pop(match)
                  call.tool_use_id = block['id']
                  turn.pending[block['id']] = call

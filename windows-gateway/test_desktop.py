@@ -11,8 +11,10 @@ import unittest
 from unittest.mock import Mock, patch
 
 from app import QApplication, HERE, Window, Qt, QPushButton, QLabel, stylesheet
-from engine import Connection, Handler, Meter, Server, VpsChannels
-from store import Store, quota
+from engine import Connection, Engine, Handler, Meter, Server, VpsChannels, VpsLink
+import continuity
+import wire
+from store import Store
 
 
 class ChannelTests(unittest.TestCase):
@@ -79,6 +81,40 @@ class ChannelTests(unittest.TestCase):
         self.assertTrue(done.wait(2))
         self.assertIsNone(pool.spare)
 
+    def test_reconnect_requires_same_service_before_sending(self):
+        link = VpsLink({'pin': 'pinned'}, threading.Event())
+        self.addCleanup(link.close)
+        with patch('engine.Connection') as create, patch('engine.VpsChannels') as pool:
+            first, second, changed = [Mock() for _ in range(3)]
+            create.return_value.__enter__.side_effect = [first, second, changed]
+            first.run.return_value = second.run.return_value = 'a' * 43
+            changed.run.return_value = 'b' * 43
+            link.connect()
+            first.connection.get_transport.return_value.is_active.return_value = False
+            self.assertIs(link.take(), pool.return_value.take.return_value)
+            self.assertEqual(create.call_count, 2)
+            second.connection.get_transport.return_value.is_active.return_value = False
+            with self.assertRaisesRegex(ValueError, 'credential changed'):
+                link.take()
+            self.assertEqual(pool.return_value.take.call_count, 1)
+            self.assertEqual(link.secret, 'a' * 43)
+
+    def test_statistics_failure_does_not_close_link(self):
+        engine = Engine(Mock())
+        link, ssh = Mock(), Mock()
+        link.connect.return_value = ssh, Mock()
+        ssh.inspect.side_effect = [RuntimeError('private'), {'health': {'忠实代理': 'healthy'}}]
+        engine.refresh = Mock()
+        def wait(seconds):
+            if seconds == 1:
+                engine.stop.set()
+            return True
+        engine.refresh.wait.side_effect = wait
+        engine.monitor(link)
+        self.assertEqual(engine.status, '运行中')
+        self.assertEqual(ssh.inspect.call_count, 2)
+        link.close.assert_not_called()
+
 
 class DesktopTests(unittest.TestCase):
     def setUp(self):
@@ -101,6 +137,37 @@ class DesktopTests(unittest.TestCase):
         self.store.change(2, 'new', 0, True)
         self.assertEqual(self.store.admit(key)[0], 401)
         self.assertIsNone(self.store.secret(2))
+        self.assertEqual(len(self.store.keys()), 1)
+        replacement = self.store.issue('replacement', 1)
+        self.assertEqual(self.store.keys()[0]['used'], 0)
+        self.assertEqual(self.store.admit(replacement)[0], 200)
+        self.assertEqual(self.store.metrics(0, 3600)[2][-1]['name'], '已删除密钥')
+
+    def test_upgrade_purges_revoked_keys_without_losing_stats(self):
+        token = self.store.secret(1)
+        _, ticket = self.store.admit(token)
+        with self.store.db() as db:
+            db.execute("PRAGMA user_version=0")
+            db.execute("UPDATE keys SET secret=NULL,hash=NULL,enabled=0")
+        upgraded = Store(self.root)
+        upgraded.finish(ticket, 200, 15, {'input_tokens': 3})
+        self.assertEqual(upgraded.keys(), [])
+        self.assertEqual(upgraded.admit(token)[0], 401)
+        total, _, recent = upgraded.metrics(0, 3600)
+        self.assertEqual((total['n'], total['i'], recent[0]['kid']), (1, 3, None))
+        with upgraded.db() as db:
+            self.assertEqual(db.execute('SELECT count(*) FROM keys').fetchone()[0], 0)
+
+    def test_delete_last_key_does_not_reimport_legacy_file(self):
+        folder = self.root / 'legacy'
+        folder.mkdir()
+        token = 'x' * 43
+        (folder / 'client.key').write_text(token)
+        store = Store(folder)
+        self.assertEqual(store.secret(1), token)
+        store.revoke(1)
+        self.assertEqual(Store(folder).keys(), [])
+        self.assertEqual(store.admit(token)[0], 401)
 
     def test_limit(self):
         key = self.store.issue('test', 3)
@@ -109,6 +176,32 @@ class DesktopTests(unittest.TestCase):
         self.assertEqual(codes.count(200), 3)
         self.assertEqual(codes.count(429), 7)
         self.assertEqual(self.store.admit(self.store.secret(1))[0], 200)
+
+    def test_compaction_proof_after_restart(self):
+        key = continuity.digest('backend-key-session')
+        cache = continuity.Sessions(self.store)
+        turn = cache.turn(key)
+        assistant = dict(role='assistant', content='answer')
+        messages = [dict(role='user', content='hello'), assistant,
+                    dict(role='user', content=[dict(type='text',
+                        text='CRITICAL: Respond with TEXT ONLY. Do NOT call any tools. '
+                        'Your task is to create a detailed summary of the conversation so far in <summary>.')])]
+        turn.prefix(messages)
+        reply = '<summary>private text</summary>'
+        record = continuity.Response(turn, False)
+        record.receive(json.dumps(dict(stop_reason='end_turn', content=[dict(type='text', text=reply)])).encode())
+        record.finish()
+        expected = wire.advance(turn.last_input, 'assistant', reply)
+        self.assertNotIn(expected.encode(), self.store.path.read_bytes())
+        self.assertNotIn('private text', self.store.read_continuity(key))
+        restarted = continuity.Sessions(Store(self.root))
+        self.assertIsNone(restarted.turn(continuity.digest('other-key')).previous.summary)
+        turn = restarted.turn(key)
+        wrapper = 'This session is being continued from a previous conversation that ran out of context.'
+        wrapper += '\n\nSummary:\nprivate text\nContinue.\n'
+        request = dict(model='claude-haiku-5-5', max_tokens=200, messages=[
+            dict(role='user', content=wrapper), assistant, dict(role='user', content='after restart')])
+        self.assertEqual(wire.project(turn.unwrap(request), continuity=turn)['_prefix'], expected)
 
     def test_meter(self):
         stream = (b'data: {"message":{"usage":{"input_tokens":5,"output_tokens":1}}}\n\n'
@@ -122,19 +215,11 @@ class DesktopTests(unittest.TestCase):
         self.assertEqual(meter.finish(), {'input_tokens': 5, 'output_tokens': 20})
         self.assertTrue(meter.done)
 
-    def test_profile_and_quota(self):
+    def test_profile(self):
         profile = dict(kind='vps', key='synthetic-workspace-key-path', user='fake', snapshot='legacy.json')
         self.store.save(profile)
         self.assertNotIn(profile['key'].encode(), self.store.path.read_bytes())
         self.assertEqual(self.store.profile(), profile)
-        self.assertEqual(self.store.snapshot_path(), 'legacy.json')
-        self.store.save_snapshot('new.json')
-        self.assertEqual(Store(self.root).snapshot_path(), 'new.json')
-        raw = json.dumps(dict(state='available', sampled_at=1000,
-                              windows=dict(five_hour=dict(used=17.5, resets_at=1400), seven_day=dict(used=115))))
-        self.assertEqual(quota(raw, 1100), {'five_hour': (17.5, 1400, 1000, False)})
-        self.assertTrue(quota(raw, 1450)['five_hour'][3])
-        self.assertEqual(quota('truncated'), {})
 
     def test_vps_inspection_executes_remote_statistics_script(self):
         (self.root / '.local/state/scfd-vps').mkdir(parents=True)
@@ -160,6 +245,7 @@ class DesktopTests(unittest.TestCase):
         self.assertEqual(stats['load'], 0.5)
         self.assertEqual(stats['uptime'], 123)
         self.assertEqual(list(stats['health'].values()), ['healthy'])
+        self.assertNotIn('quota', stats)
 
     def test_http(self):
         key = self.store.issue('http', 1)

@@ -1,5 +1,5 @@
 """Local relay and SSH lifecycle for the Windows desktop application."""
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from http.server import ThreadingHTTPServer
 import json
 from pathlib import Path
@@ -11,12 +11,10 @@ import threading
 import time
 import paramiko
 
-from store import quota
-
-
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / 'gateway'))
 import local
+import continuity
 import wire
 from transport import relay
 
@@ -169,6 +167,7 @@ class Handler(local.LocalHandler):
         code, ticket = self.server.store.admit(token, charge)
         if code != 200:
             return self.error(code, 'Daily request limit reached' if code == 429 else 'Invalid gateway key')
+        self.client_scope = continuity.digest(token)
         del self.headers['Authorization']
         del self.headers['x-api-key']
         self.headers['x-api-key'] = self.server.local_key
@@ -193,6 +192,10 @@ class Handler(local.LocalHandler):
 
 class Server(ThreadingHTTPServer):
     allow_reuse_address = False
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.sessions = continuity.Sessions()
 
     def handle_error(self, request, client_address):
         pass
@@ -223,8 +226,8 @@ class Connection:
     def __exit__(self, *args):
         self.connection.close()
 
-    def run(self, *argv):
-        stdin, stdout, stderr = self.connection.exec_command(shlex.join(argv), timeout=180)
+    def run(self, *argv, timeout=180):
+        stdin, stdout, stderr = self.connection.exec_command(shlex.join(argv), timeout=timeout)
         stdin.channel.shutdown_write()
         output = stdout.read().decode()
         error = stderr.read().decode()
@@ -234,20 +237,17 @@ class Connection:
 
     def inspect(self):
         start = time.monotonic()
-        # Select only non-secret OS statistics and the optional subscription snapshot.
+        # Subscription queries run independently of relay health checks.
         stats = json.loads(self.run('python3', '-c', '''
 import json,os,platform,shutil,pathlib
 base = pathlib.Path.home()/'.local/state/scfd-vps'
 mem = {l.split(':')[0]: int(l.split()[1]) for l in pathlib.Path('/proc/meminfo').read_text().splitlines()}
 disk = shutil.disk_usage(base)
-snapshot=pathlib.Path.home()/'.local/state/safe-code-desktop-api/subscription-snapshot.json'
 print(json.dumps(dict(kernel=platform.system()+' '+platform.release(),arch=platform.machine(),
     cores=os.cpu_count(),load=round(os.getloadavg()[0],2),mem=mem['MemTotal'],free=mem['MemAvailable'],
-    disk=disk.total,available=disk.free, uptime=int(float(pathlib.Path('/proc/uptime').read_text().split()[0])),
-    snapshot=snapshot.read_text() if snapshot.is_file() and snapshot.stat().st_size<65536 else '')))
+    disk=disk.total,available=disk.free, uptime=int(float(pathlib.Path('/proc/uptime').read_text().split()[0])))))
 '''))
         stats['ping'] = round((time.monotonic()-start)*1000)
-        stats['quota'] = quota(stats.pop('snapshot'))
         ok = self.run('python3', '-IB', '-c', '''
 from pathlib import Path
 import socket
@@ -264,27 +264,83 @@ with socket.socket(socket.AF_UNIX) as sock:
         return stats
 
 
+class VpsLink:
+    """Keep the HTTP listener and pending approvals independent of an SSH connection."""
+
+    def __init__(self, profile, stop):
+        self.profile, self.stop = profile, stop
+        self.lock = threading.Lock()
+        self.resources = ExitStack()
+        self.ssh = self.channels = self.secret = None
+
+    def connected(self):
+        ssh = self.ssh
+        transport = ssh and ssh.connection.get_transport()
+        return bool(transport and transport.is_active())
+
+    def connect(self):
+        with self.lock:
+            if self.stop.is_set():
+                raise EOFError()
+            if not self.connected():
+                self._disconnect()
+                with ExitStack() as pending:
+                    ssh = pending.enter_context(Connection(self.profile))
+                    secret = ssh.run('cat', '.local/state/scfd-vps/service')
+                    if len(secret) < 32 or (self.secret and not secrets.compare_digest(secret, self.secret)):
+                        raise ValueError('Remote service credential changed')
+                    if self.stop.is_set():
+                        raise EOFError()
+                    self.channels = VpsChannels(ssh.connection.get_transport())
+                    pending.callback(self.channels.close)
+                    self.resources = pending.pop_all()
+                    self.ssh, self.secret = ssh, secret
+            return self.ssh, self.channels
+
+    def take(self):
+        # A fresh transport is safe only before relay() sends any request bytes.
+        for attempt in range(3):
+            try:
+                _, channels = self.connect()
+                return channels.take()
+            except paramiko.AuthenticationException:
+                raise
+            except (EOFError, OSError, paramiko.SSHException):
+                if attempt == 2 or self.stop.wait(1 + attempt):
+                    raise
+
+    def _disconnect(self):
+        self.resources.close()
+        self.channels = self.ssh = None
+
+    def close(self):
+        with self.lock:
+            self._disconnect()
+
+
 @contextmanager
-def listen(ssh, store, busy, port=18643):
-    transport = ssh.connection.get_transport()
+def listen(link, store, busy, port=18643, *, sessions=None):
 
     class Tunnel(socketserver.BaseRequestHandler):
         def handle(self):
-            with channels.take() as channel:
+            try:
+                channel = link.take()
+            except (EOFError, OSError, paramiko.SSHException, RuntimeError, ValueError):
+                return
+            with channel:
                 relay(self.request, channel)
 
-    secret = ssh.run('cat', '.local/state/scfd-vps/service')
-    if len(secret) < 32:
-        raise ValueError('Invalid remote configuration')
+    link.connect()
     with socketserver.ThreadingTCPServer(('127.0.0.1', 0), Tunnel) as tunnel, \
             Server(('127.0.0.1', port), Handler) as server:
         server.store, server.busy = store, busy
+        if sessions is not None:
+            server.sessions = sessions
         server.local_key = secrets.token_urlsafe(32)
         server.tunnel_port = tunnel.server_address[1]
-        server.service_key, server.with_tools = secret, True
+        server.service_key, server.with_tools = link.secret, True
         server.vps = True
         tunnel.daemon_threads = True
-        channels = VpsChannels(transport)
         for instance in (server, tunnel):
             threading.Thread(target=instance.serve_forever, args=(0.1,), daemon=True).start()
         try:
@@ -292,7 +348,6 @@ def listen(ssh, store, busy, port=18643):
         finally:
             server.shutdown()
             tunnel.shutdown()
-            channels.close()
 
 
 class Engine:
@@ -306,7 +361,7 @@ class Engine:
         self.stop = threading.Event()
         self.refresh = threading.Event()
         self.thread = None
-        self.ssh = None
+        self.link = None
 
     def busy(self, delta):
         with self.lock:
@@ -325,28 +380,39 @@ class Engine:
     def halt(self):
         self.stop.set()
         self.refresh.set()
-        if self.ssh:
-            self.ssh.connection.close()
+        link = self.link
+        ssh = link and link.ssh
+        if ssh:
+            ssh.connection.close()
+
+    def monitor(self, link):
+        while not self.stop.is_set():
+            self.refresh.clear()
+            try:
+                ssh, _ = link.connect()
+                self.stats = ssh.inspect()
+                self.detail = ''
+                self.status = ('运行中' if self.stats['health'].get('忠实代理') == 'healthy'
+                               else '服务异常')
+            except paramiko.AuthenticationException:
+                raise
+            except (EOFError, OSError, paramiko.SSHException, RuntimeError, ValueError, KeyError) as exc:
+                self.detail = '远程服务检查失败 · ' + type(exc).__name__
+                self.status = '服务异常' if link.connected() else '重连中'
+                self.refresh.wait(3)
+                continue
+            for _ in range(30):
+                if self.refresh.wait(1) or not link.connected():
+                    break
 
     def run(self):
         try:
             while not self.stop.is_set():
                 self.status, self.detail, self.stats = '连接中', '', {}
                 try:
-                    with Connection(self.store.profile()) as ssh:
-                        self.ssh = ssh
-                        if self.stop.is_set():
-                            break
-                        with listen(ssh, self.store, self.busy):
-                            while not self.stop.is_set():
-                                self.refresh.clear()
-                                self.stats = ssh.inspect()
-                                self.status = ('运行中' if self.stats['health'].get('忠实代理') == 'healthy'
-                                               else '服务异常')
-                                if self.refresh.wait(30):
-                                    continue
-                                if not ssh.connection.get_transport().is_active():
-                                    raise EOFError()
+                    self.link = VpsLink(self.store.profile(), self.stop)
+                    with listen(self.link, self.store, self.busy, sessions=continuity.Sessions(self.store)):
+                        self.monitor(self.link)
                 except paramiko.AuthenticationException:
                     self.detail = 'SSH 身份验证失败，请检查连接设置'
                     self.status = '验证失败'
@@ -358,7 +424,9 @@ class Engine:
                 except Exception as exc:
                     self.detail = '远程服务检查失败 · ' + type(exc).__name__
                 finally:
-                    self.ssh = None
+                    if self.link:
+                        self.link.close()
+                        self.link = None
                 if not self.stop.is_set():
                     self.status = '重连中'
                     self.refresh.clear()

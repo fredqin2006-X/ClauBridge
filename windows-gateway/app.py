@@ -8,13 +8,14 @@ from PySide6.QtCore import (Qt, QTimer, QSize, QPoint, QPointF, QRect, QRectF, Q
     QVariantAnimation, Signal)
 from PySide6.QtGui import (QColor, QFont, QIcon, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap)
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
-from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QDialog, QFileDialog,
+from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QDialog,
     QFrame, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMainWindow, QMenu,
     QMessageBox, QProgressBar, QPushButton, QSizePolicy, QSpinBox, QStackedWidget, QSystemTrayIcon,
     QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget, QToolTip)
 
 from engine import ADDRESS, Engine
-from store import APP, DATA, Store, midnight, quota
+from store import APP, DATA, Store, midnight
+from subscription import USAGE, WorkspaceRead, current_windows
 from controls import GREEN, MUTED, RED, HERE, ICONS, icon, label, button, row, box, rule, stylesheet
 from management import Management
 
@@ -310,7 +311,7 @@ class Window(QMainWindow):
         self.store = store
         self.engine = Engine(store)
         self.profile = store.profile() or {}
-        self.snapshot_path = store.snapshot_path()
+        self.reset_quota()
         self.setWindowTitle(APP)
         self.setWindowIcon(logo())
         self.resize(1060, 734)
@@ -389,6 +390,8 @@ class Window(QMainWindow):
         self.timer.start(1500)
         self.engine.start()
         self.select(SETTINGS)
+        if self.ops.auto_connect.isChecked():
+            self.ops.connect(automatic=True)
 
     def home(self, layout):
         strip, top = card(gap=8, margin=16)
@@ -462,8 +465,8 @@ class Window(QMainWindow):
         self.plot = Plot()
         chart.addWidget(self.plot, 1)
         quota_frame, quota = card(gap=9, margin=16)
-        row(quota, label('Claude 订阅额度', 'section'), None,
-            button('选择快照', 'folder-open', self.pick_quota, 'action'))
+        self.quota_refresh = button('', 'refresh-cw', self.refresh_quota, 'icon', '刷新 Claude 订阅额度')
+        row(quota, label('Claude 订阅额度', 'section'), None, self.quota_refresh)
         self.source = label('', 'small', True)
         quota.addWidget(self.source)
         self.quotas = []
@@ -541,16 +544,16 @@ class Window(QMainWindow):
         self.auto.toggled.connect(self.autorun)
         body.addWidget(self.auto)
         body.addWidget(label('更换 EXE 位置后需重新设置此项。', 'small', True))
+        body.addWidget(self.ops.auto_connect)
         body.addStretch()
         layout.addStretch()
 
     def set_target(self, profile):
         if self.engine.active:
             return self.message('仍有请求正在处理，请在请求完成后保存。')
-        if self.snapshot_path:
-            profile = dict(profile, snapshot=self.snapshot_path)
         self.store.save(profile)
         self.profile = profile
+        self.reset_quota()
         self.engine.halt()
         self.reconnect()
         self.select(0)
@@ -580,23 +583,32 @@ class Window(QMainWindow):
             self.auto.blockSignals(False)
             self.message('无法更新 Windows 登录启动设置')
 
-    def pick_quota(self):
-        path = QFileDialog.getOpenFileName(self, 'Safe Code 订阅额度快照', '', 'JSON (*.json)')[0]
-        if path:
-            if not self.local_quota(path):
-                return self.message('没有可读取的 Safe Code 额度数据')
-            self.store.save_snapshot(path)
-            self.snapshot_path = path
-            self.tick()
+    def reset_quota(self):
+        self.quota_data = {}
+        self.quota_pending = False
+        self.quota_due = self.quota_retry = 0
 
-    @staticmethod
-    def local_quota(path):
-        try:
-            if path and Path(path).is_file() and Path(path).stat().st_size < 65536:
-                return quota(Path(path).read_bytes())
-        except OSError:
-            pass
-        return {}
+    def refresh_quota(self):
+        if not self.profile or self.quota_pending or time.monotonic() < self.quota_retry:
+            return
+        profile = self.profile
+        self.quota_pending = True
+        self.quota_refresh.setEnabled(False)
+        self.source.setText('正在查询 Claude 订阅额度…')
+
+        def received(data):
+            if profile is not self.profile:
+                return
+            self.quota_pending = False
+            self.quota_data = data
+            self.quota_due = time.monotonic() + 60
+            if data.get('error') == 'limited':
+                retry = data.get('retry')
+                self.quota_retry = time.monotonic() + (max(60, retry) if type(retry) is int else 300)
+                self.quota_due = self.quota_retry
+            self.show_quota()
+
+        WorkspaceRead(self, profile, USAGE, received)
 
     def edit_key(self, key=None):
         dialog = QDialog(self)
@@ -633,10 +645,13 @@ class Window(QMainWindow):
         elif action == 'pencil':
             self.edit_key(key)
         elif action == 'trash-2':
-            if QMessageBox.warning(self, '撤销密钥', f'永久撤销 “{key["name"]}” 后，使用它的客户端将无法继续请求。'
-                                   '\n该操作无法撤销。', QMessageBox.Ok | QMessageBox.Cancel,
+            if QMessageBox.warning(self, '删除密钥', f'永久删除 “{key["name"]}” 后，使用它的客户端将无法继续请求。'
+                                   '\n历史请求将匿名保留。该操作无法撤销。', QMessageBox.Ok | QMessageBox.Cancel,
                                    QMessageBox.Cancel) == QMessageBox.Ok:
+                secret = self.store.secret(kid)
                 self.store.revoke(kid)
+                if secret and QApplication.clipboard().text() == secret:
+                    QApplication.clipboard().clear()
         else:
             self.store.change(kid, key['name'], key['daily'], not key['enabled'])
         self.tick()
@@ -663,38 +678,50 @@ class Window(QMainWindow):
 
     def key_rows(self, obj, keys):
         for i, key in enumerate(keys):
-            status = '已撤销' if key['revoked'] else '启用' if key['enabled'] else '已停用'
+            status = '启用' if key['enabled'] else '已停用'
             cell(obj, i, 0, key['name'])
             cell(obj, i, 1, key['hint'], MUTED)
             cell(obj, i, 2, status, GREEN if key['enabled'] else MUTED)
             cell(obj, i, 3, f'{key["used"]} / {key["daily"] or "不限"}')
             cell(obj, i, 4, when(key['last']))
-            if key['revoked']:
-                continue
             actions = QWidget()
             controls = box(actions, False, 3)
             toggle = ('pause', '停用') if key['enabled'] else ('play', '启用')
-            for action, tip in [('copy', '复制密钥'), ('pencil', '编辑'), toggle, ('trash-2', '永久撤销')]:
+            for action, tip in [('copy', '复制密钥'), ('pencil', '编辑'), toggle, ('trash-2', '永久删除')]:
                 controls.addWidget(button('', action, lambda k=key, a=action: self.key_action(k, a), 'icon', tip))
             obj.setCellWidget(i, 5, actions)
 
-    def update_usage(self):
-        local = self.local_quota(self.snapshot_path)
-        windows = local or self.engine.stats.get('quota', {})
-        if windows:
-            self.source.setText(('本地文件' if local else 'VPS 快照') + '  ·  '
-                                + when(next(iter(windows.values()))[2], '%Y-%m-%d %H:%M:%S'))
+    def show_quota(self):
+        data = self.quota_data
+        windows = current_windows(data)
+        self.quota_refresh.setEnabled(bool(self.profile) and not self.quota_pending
+                                      and time.monotonic() >= self.quota_retry)
+        if not self.profile:
+            self.source.setText('尚未接入 VPS')
+        elif self.quota_pending:
+            self.source.setText('正在查询 Claude 订阅额度…')
+        elif windows:
+            self.source.setText('Claude  ·  ' + when(data['sample'], '%Y-%m-%d %H:%M:%S'))
         else:
-            self.source.setText('暂无 Claude 订阅额度快照。')
+            messages = {'login': '请在 VPS 检查 Claude 订阅登录状态',
+                        'limited': '查询受限，稍后自动重试',
+                        'ssh': '无法连接 VPS 工作账户',
+                        'upstream': 'Claude 额度查询失败，稍后自动重试'}
+            self.source.setText(messages.get(data.get('error'), '暂无有效的 Claude 订阅额度'))
         for (info, bar), key in zip(self.quotas, ('five_hour', 'seven_day')):
             if key in windows:
-                used, reset, _, stale = windows[key]
-                info.setText(('快照已过期  ·  ' if stale else '') + f'已用 {used:g}%  ·  重置 {when(reset)}')
+                used, reset = windows[key]
+                info.setText(f'已用 {used:g}%' + (f'  ·  重置 {when(reset)}' if reset else ''))
                 bar.setValue(round(used))
                 bar.show()
             else:
                 bar.hide()
                 info.setText('无数据')
+
+    def update_usage(self):
+        if self.isVisible() and not self.isMinimized() and time.monotonic() >= self.quota_due:
+            self.refresh_quota()
+        self.show_quota()
         rows = []
         for period, since in [('今天', midnight()), ('近 5 小时', time.time()-18000),
                               ('近 7 天', time.time()-604800)]:
@@ -787,6 +814,8 @@ class Window(QMainWindow):
     def refresh(self):
         if self.pages.currentIndex() >= 5:
             return self.ops.refresh()
+        if self.pages.currentIndex() == 1:
+            self.refresh_quota()
         self.engine.refresh.set()
         self.tick()
 

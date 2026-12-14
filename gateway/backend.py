@@ -148,14 +148,18 @@ class BatchBridge:
 
     def load_references(self, turn, supplied, batch):
         catalog = {t['name']: t for t in current_tools.get()}
-        known = {t['name'] for t in turn.tools}
+        with turn.lock:
+            if turn.exited or turn.pending.keys() != supplied.keys():
+                raise dg.GatewayError('Tool batch expired or changed before delivery.', 409)
+            known = {t['name'] for t in turn.tools}
+            names = batch.names if batch else {k: call.name for k, call in turn.pending.items()}
         added = {}
         converted = dict(supplied)
         for key, result in supplied.items():
             refs = [b['tool_name'] for b in result['content'] if b['type'] == 'tool_reference']
             if not refs:
                 continue
-            name = batch.names[key] if batch else turn.pending[key].name
+            name = names.get(key)
             if name != 'ToolSearch' or result['is_error'] or any(ref not in catalog for ref in refs):
                 raise dg.GatewayError('Unexpected tool reference.', 400)
             for ref in refs:
@@ -265,9 +269,9 @@ class PrivateHandler(dg.Handler):
         faithful = self.manager.faithful
         # The upstream suggestion detector needs the full conversation, which the relay has hashed.
         if prefix and all(b['type'] == 'text' for b in content):
-            text = ''.join(b['text'] for b in content).strip()
-            if (text.startswith('[SUGGESTION MODE: Suggest what the user might naturally type next into Claude Code.]')
-                    and text.endswith('Reply with ONLY the suggestion, no quotes or explanation.')):
+            text = ' '.join(''.join(b['text'] for b in content).lower().split())
+            if (text.startswith('[suggestion mode:') and ']' in text and
+                    re.search(r'\breply with only the suggestion\b[^.!?]{0,80}[.!]?\Z', text)):
                 return faithful.local_reply(clean['model'], '')
         if returning_tools:
             # Upstream matches tool IDs alone. Bind the result to the actual exchange too.

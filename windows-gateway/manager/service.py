@@ -25,13 +25,23 @@ def review_request(conn, path, headers, data):
             if len(raw) > 2**20:
                 raise ValueError('Oversized review')
             message = json.loads(raw)
-            blocks = message.get('content')
-            if (message.get('type') != 'message' or message.get('role') != 'assistant'
-                    or not isinstance(blocks, list) or not blocks
-                    or any(b.get('type') != 'text' or not isinstance(b.get('text'), str)
-                           or not b['text'].strip() for b in blocks)):
+            if (not isinstance(message, dict) or message.get('type') != 'message'
+                    or message.get('role') != 'assistant' or not isinstance(message.get('content'), list)
+                    or message.get('stop_reason') not in ('end_turn', 'stop_sequence')):
                 raise ValueError('Expected text review')
-            return message
+            content = []
+            for block in message['content']:
+                if not isinstance(block, dict):
+                    raise ValueError('Invalid review block')
+                if block.get('type') in ('thinking', 'redacted_thinking'):
+                    continue
+                if block.get('type') != 'text' or not isinstance(block.get('text'), str):
+                    raise ValueError('Expected text review')
+                if block['text'].strip():
+                    content.append({'type': 'text', 'text': block['text']})
+            if not content:
+                raise ValueError('Empty text review')
+            return {**message, 'content': content}
     except HTTPException as exc:
         raise ValueError('Review provider unavailable') from exc
     finally:

@@ -1,8 +1,28 @@
 # ClauBridge 维护与发版
 
-适用于 Windows 桌面网关和自管 Ubuntu VPS，基线为 `v1.0.5`。公开仓库只发布 VPS 版。NAS 私有部署版已停止维护，不再向其移植改动。
+适用于 Windows 桌面网关和自管 Ubuntu VPS，当前版本为 `v1.1.0`。公开仓库只发布 VPS 版。NAS 私有部署版已停止维护，不再向其移植改动。
 
 [请求时序](img_claubridge_flow.svg) · [路径与内容过滤](../README.md#路径与内容过滤) · [部署和构建](../windows-gateway/README.md) · [发布检查](#发布检查)
+
+## 工具执行期间插话
+
+`v1.0.7` 处理了显式停止、取消审批和并行读图，但把成功工具结果后面的普通文字一概拒绝。Claude Code 2.1.346 会把工作期间的插话放在同一条 `user` 消息里，紧随 `tool_result`。旧版在 SSH 转发前返回 `400 Unmatched text beside tool results`。自动续聊会保留出错的输入并附加“继续”，因此也会失败。
+
+`v1.0.8` 的 [attach_mid_turn_text](../gateway/wire.py) 在合并图片说明后、处理停止标志前核对整批 ID。只把尾随的客户端文字作为独立文本块带回一次，保留原工具内容、错误标记和工具 ID。插话没有审批效力。无需匹配特定英文插话模板，计数、当前请求和回放使用同一套规则。上游 CLI 等待 MCP 回填时已关闭标准输入，补充文字通过本轮 MCP 返回，模型收到的内容带有来源说明。现有 VPS 可以直接接收，修复这项 400 只需换 Windows 包。
+
+`v1.0.9` 支持完整批次内前置、穿插和尾随的文字，保留用户单独发的“继续”。取消工具可以没有后续消息，仍需匹配失败结果与工具 ID。新版本还更新了远端附件校验、工具批次状态检查和独立审核回复处理。等活动请求和挂起工具结束后再[升级后端](../windows-gateway/README.md#升级到-v109)。
+
+诊断时先看 `api-request-blob` 的块类型、顺序、是否报错和 ID 对应关系。缺少结果、重复 ID、与工具结果混排的顶层附件和未闭合的开头提醒仍会被拒绝。VPS 上的会话、历史或挂起工具不匹配仍返回 409。不要为验证重放真实用户工具，使用合成输入。
+
+## 读图后返回 400
+
+Claude Code 2.1.346 在 `Read` 返回缩放图片后，会在 `tool_result` 旁边附上 `[Image: original ...]` 坐标换算说明。`v1.0.6` 只处理紧邻图片的一条说明。并行读图时，客户端可以先发全部工具结果，再发多条说明。余下的说明会被当作用户正文，导致本机返回 400，尚未进入 SSH。
+
+`v1.0.7` 在 [wire.py](../gateway/wire.py) 中先校验工具结果，再按批次归并说明。当前轮、计数与历史回放采用一致的规则。排查时核对客户端请求里的块顺序，界面上显示的文件顺序可能不同。回归用例为 `test_parallel_read_notes_after_all_results` 和 `test_mixed_sizes_and_ambiguous_notes`。相关识别规则、压缩校验、断线恢复和剩余限制见[兼容性清单](COMPATIBILITY.md)。
+
+先只换 Windows 客户端，保持原 VPS、工作用户和会话，在原对话单独发送“继续”。不要在等待工具回填时重启或重新部署后端。挂起工具通常保留 30 分钟；超时、换后端或丢失挂起状态会导致 409。不要关闭历史摘要或工具 ID 校验来强行续接。
+
+另一个独立的 400 “消息请求格式无效”可能来自 MCP 对端在 `write` 和 `flush` 之间退出。上游补丁让关闭与发送共用连接锁。等挂起任务结束再更新 VPS，才能应用此项修复。回归用例：`test_read_image_coordinates_and_retry`、`test_read_image_coordinates_stream`、`test_image_tool_result_round_trip`。
 
 ## 持续重连
 
@@ -26,7 +46,9 @@
 | --- | --- | --- |
 | 桌面生命周期 | [app.py](../windows-gateway/app.py)、[controls.py](../windows-gateway/controls.py) | 单实例唤回，关闭窗口进入托盘，显式退出才停止本机服务。活动请求期间阻止手动停止。管理服务器只在“连接设置”中连接和断开，未连接时部署和维护页不可进入。表格按批次刷新，页面切换使用快照过渡，不在活动页面上长期挂载图形效果。 |
 | 接入与计量 | [engine.py](../windows-gateway/engine.py) 的 `Handler`、`Meter`，以及 [store.py](../windows-gateway/store.py) | 仅监听回环地址。每次准入的消息请求占用一次额度，流式写入即时转发。密钥用 DPAPI 保护，记录统计字段。旧 NAS 配置不能被当成 VPS 目标。 |
-| SSH 与探测 | `Connection`、`Engine.run`、`listen`、`VpsChannels`、[transport.py](../gateway/transport.py) | 校验主机指纹，单次使用 SSH 通道，首字节发出后不自动重放。预热失败可重开通道。统计脚本、Socket 探测和 `VPS_TUNNEL` 各自运行在独立解释器中。 |
+| 订阅与登录状态 | [subscription.py](../windows-gateway/subscription.py) | 用量页查询转发目标；部署提示查询本次管理目标。两者均通过固定主机指纹的独立 SSH 工作连接执行。仅在 VPS 上使用 Claude 登录信息，限流时退避，不将异常原文或账户资料返回界面，不在网关健康探测中执行。 |
+| SSH 与探测 | `Connection`、`VpsLink`、`Engine.monitor`、`listen`、`VpsChannels`、[transport.py](../gateway/transport.py) | 校验主机指纹和服务密钥，单次使用 SSH 通道，首字节发出后不自动重放。预热失败可重开通道。统计脚本、Socket 探测和 `VPS_TUNNEL` 各自运行在独立解释器中。 |
+| 本机续接 | [continuity.py](../gateway/continuity.py)、[store.py](../windows-gateway/store.py) | 按服务、本机密钥和会话隔离。只保存摘要长度及哈希值，完整回复才生成压缩校验记录。压缩或裁剪后仍由后端复核历史哈希。 |
 | API 与输入 | [local.py](../gateway/local.py)、[wire.py](../gateway/wire.py) | 分离本机凭据和服务凭据。普通请求重建为当前轮与历史摘要，计数留在本机。流式客户端断开时通知上游。保留独立审核分流。 |
 | 状态与工具 | [backend.py](../gateway/backend.py) 的 `PrivateHandler`、`PrivateHistory`、`AdmissionSlots`、`BatchBridge` | 远端复核规范化请求。工具回填绑定会话、摘要与挂起 ID。历史冲突返回 409。容量不足时保留检查点。兼容串行 MCP、乱序回填、取消和工具目录刷新。 |
 | 远端运行 | [service.py](../windows-gateway/manager/service.py)、[上游补丁](../upstream-faithful-desktop.patch) | 普通工作用户通过私有 Socket 提供服务。远端 CLI 负责推理，客户端工具由本机执行。独立审核另走第三方 HTTPS。保留断连检查、已确认输入的中断续接、流式心跳和批次完整性检查。 |
@@ -51,18 +73,42 @@
 
 ## 发布检查
 
-按 [开发说明](../windows-gateway/README.md#开发) 准备依赖，在仓库的 `windows-gateway` 目录执行。下面只用本机临时目录、回环服务和模拟 CLI。失败时停止发布并检查对应模块。
+### 全量测试
+
+`v1.1.0` 的本地全量基线为 **94 项自动化测试**，另有 **1 次 ZIP 解压自检**。修改期间可只跑相关测试。最终构建统一执行 [build.py](../windows-gateway/build.py)，每次都重新跑全量，不能沿用旧结果。
+
+| 测试文件 | 基线 | 覆盖范围 |
+| --- | ---: | --- |
+| [test_gateway.py](../gateway/test_gateway.py) | 61 | 鉴权、审核隔离、分块与 gzip、提醒、路径、工具 ID、附件、插话、停止、审批、批量回填、SSE、历史裁剪、手动和自动压缩、会话隔离 |
+| [test_desktop.py](../windows-gateway/test_desktop.py) | 15 | SSH 通道、重连、远端统计、密钥删除与迁移、限额、用量、重启后续接、窗口与托盘 |
+| [test_management.py](../windows-gateway/test_management.py) | 14 | 本次管理程序、GUI 管道、自动连接与指纹、授权提示、额度刷新、部署队列、布局、桌面接入还原、模拟 VPS 安装与回滚 |
+| [test_subscription.py](../windows-gateway/test_subscription.py) | 4 | 运行实际查询脚本，模拟 HTTPS 和 CLI；验证响应过滤、重置时间、限流和登录失败 |
+
+网关中的 7 项 `test_mid_turn_` 已计入 61 项。覆盖读图插话和自动重试、失败工具后连发两条、残缺与错序批次、乱序多图、Skill 和工具引用、插话后自动压缩、插话后手动压缩。测试检查收到的内容、执行次数和下一轮续接。
+
+在 `windows-gateway` 目录按[开发说明](../windows-gateway/README.md#开发)准备依赖。桌面测试使用原生 Windows Qt 环境，离屏平台的字体宽度可能不同。开发时按名称筛选的示例如下。
 
 ```powershell
 $py = (Resolve-Path .\.venv\Scripts\python.exe).Path
-& $py -B -X utf8 -m unittest -v test_desktop.DesktopTests.test_vps_inspection_executes_remote_statistics_script
-if ($LASTEXITCODE) { throw 'Remote statistics regression' }
-& $py -B -X utf8 ..\gateway\test_gateway.py -v
-if ($LASTEXITCODE) { throw 'Gateway regression' }
+& $py -B -X utf8 ..\gateway\test_gateway.py -v -k mid_turn
+if ($LASTEXITCODE) { throw 'Steering regression' }
 ```
 
+最终构建使用以下命令。
+
+```powershell
+.\.venv\Scripts\python.exe -B -X utf8 build.py
+if ($LASTEXITCODE) { throw 'Release checks or build failed' }
+```
+
+构建先编译管理程序，设置 `SCFD_TEST_OPS` 指向本次产物，再由 [release_tests.py](../windows-gateway/release_tests.py) 分进程发现 `gateway` 和 `windows-gateway` 下的 `test_*.py`，隔离两套同名 `management` 模块。每个模块至少达到表中基线，新增用例也全部执行。失败、错误、跳过、预期失败、数量不足或未执行完都会中止打包。新增或迁移测试时同步更新 `SUITES` 和上表。通过后才运行 PyInstaller、生成 ZIP 并解压执行 `--self-check`。自检失败不会替换已有 ZIP。
+
+### 实机与发布
+
+独立 VPS 实测需要真实推理，单独记录，未计入上述 94 项。涉及工具或续接时，在测试端用合成输入验证普通工具插话、图片插话、后续追问和压缩，检查随机码只出现一次、回复内容正确和远端会话 ID 连续。修改 SSH 等待逻辑时加测工具回填前断线重连。
+
 1. 检查 `git status --short`、`git diff --check` 和上一次标签以来的差异。删除模块或导入前先搜索调用点，包括 `python3 -c` 字符串、动态导入、资源名、部署清单和测试。禁止把私有配置、真实输入、诊断日志或上游工作树打入发布仓库。
-2. 对照 `windows-gateway/version.txt` 和 `manager/Manager.csproj` 的版本。按 [构建与解压验证](../windows-gateway/README.md#开发) 生成 ZIP，运行 `test_desktop` 和 `test_management`。确认测试使用本次包内的管理程序。`build.py` 自动执行的 `--self-check` 覆盖窗口和管理资源，未连接 VPS。
+2. 对照 `windows-gateway/version.txt` 和 `manager/Manager.csproj` 的版本。核对完整构建日志中的两组测试数量及 `OK`，确认解压自检通过。需要复查包内管理程序时按[开发说明](../windows-gateway/README.md#开发)设置 `SCFD_TEST_OPS` 后再跑 Windows 组。
 3. 实机验收时，在授权的测试环境用解压后的程序连接工作账户。确认首次探测及至少一次 30 秒周期刷新后仍为 `运行中`。用合成输入检查文本、SSE、获批的项目外临时文件读取、工具回填和中断续接。单独记录服务探测、登录、真实推理及独立审核的结果。未执行项标为未验证。
 4. 从通过验证的提交打标签。给 ZIP 加版本号后生成 `SHA256SUMS.txt`，核对发布页的标签、文件名、大小以及下载包 SHA-256。保留当前包和可用回滚版本。文档和测试变更无需替换既有二进制包。
 
