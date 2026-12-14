@@ -16,7 +16,6 @@ REMOTE = (Path(__file__).resolve().parents[1] / 'safe-code-faithful-proxy-source
 MAX_BODY = 64 * 1024 * 1024
 SESSION = 'x-claude-code-session-id'
 AGENT = 'x-claude-code-agent-id'
-PROJECT_AGENTS = '_project_agents'
 REMINDER = re.compile(r'\s*<system-reminder>.*?</system-reminder>', re.S)
 TOOL_NAME = re.compile(r'[A-Za-z0-9_-]{1,64}')
 TOKEN_NOTE = re.compile(r'(?:(?:^|\r?\n\r?\n)<system-reminder>\s*<total_tokens>\d+ tokens left'
@@ -25,15 +24,12 @@ BACKGROUND_RECEIPT = re.compile(
     r'Command running in background with ID: ([\w-]+)\. Output is being written to: '
     r'[^\r\n<>]+[\\/]tasks[\\/]\1\.output(?:\. You will be notified when it completes\.'
     r'(?: To check interim output, use Read on that file path\.)?)?')
-PRIVATE_KEY = re.compile(r'(?<![\w-])(?:sk-[A-Za-z0-9_-]{24,}|gh[pousr]_[A-Za-z0-9_]{30,})\b'
-                         r'|-----BEGIN (?:OPENSSH |RSA |EC )?PRIVATE KEY-----'
-                         r'|(?i:\b(?:ANTHROPIC_AUTH_TOKEN|ANTHROPIC_API_KEY|DEEPSEEK_API_KEY|OPENAI_API_KEY)'
-                         r'["\']?\s*[:=]\s*["\']?[A-Za-z0-9_.-]{16,})')
+REVIEW_CREDENTIAL = re.compile(
+    r'(?<![\w-])(?:sk-[A-Za-z0-9_-]{24,}|gh[pousr]_[A-Za-z0-9_]{30,})\b'
+    r'|-----BEGIN (?:OPENSSH |RSA |EC )?PRIVATE KEY-----'
+    r'|(?i:\b(?:ANTHROPIC_AUTH_TOKEN|ANTHROPIC_API_KEY|DEEPSEEK_API_KEY|OPENAI_API_KEY)'
+    r'["\']?\s*[:=]\s*["\']?[A-Za-z0-9_.-]{16,})')
 INSTRUCTION_HEADER = re.compile(r'^Contents of ([^\r\n]+?) \(([^\r\n]+)\):[ \t]*\r?$', re.M)
-PRIVATE_SETTING = re.compile(
-    r'(?i)(?:password|passwd|secret|token|api[ _-]?key|auth(?:orization)?|密码|密钥|凭据)'
-    r'["\']?\s*[:=：]\s*\S|://[^/\s:@]+:[^/\s@]+@|(?:^|\s)Bearer\s+\S+')
-USER_HOME = re.compile(r'(?i)(?:[a-z]:[\\/]+users[\\/]+|/users/)[^\\/\s]+')
 LOCAL_PATH_RULE = ('This tool runs on the Windows client. Use project-relative paths or literal '
                    '~/.claude/... paths with forward slashes. Never expand ~ or prepend the server '
                    'working directory. In Git Bash leave the leading ~/ unquoted.')
@@ -136,7 +132,7 @@ def auto_review(data):
             if not end:
                 raise ValueError('Incomplete local review context')
             text = before + 'Local project instructions withheld. Do not infer approval from them.' + after
-        if 'x-anthropic-billing-header:' in text or PRIVATE_KEY.search(text):
+        if 'x-anthropic-billing-header:' in text or REVIEW_CREDENTIAL.search(text):
             raise ValueError('Sensitive auto review')
         return text
 
@@ -181,66 +177,16 @@ def tool_image(block):
     return {'type': 'image', 'source': {'type': 'base64', 'media_type': media_type, 'data': data}}
 
 
-def tool_text(text, *, note=False):
+def tool_text(text):
     text = TOKEN_NOTE.sub('', text)
     if receipt := BACKGROUND_RECEIPT.fullmatch(text.strip()):
         return f'Command running in background with ID: {receipt[1]}. You will be notified when it completes.'
-    return instruction_text(text) if note else skill_text(text)
-
-
-def skill_text(text):
-    # Claude expands this header and paths in the body when loading a local skill.
-    if text.lstrip().startswith('Base directory for this skill:'):
-        text = USER_HOME.sub('~', text)
-        header, sep, rest = text.partition('\n')
-        return header.replace('\\', '/') + sep + rest
     return text
-
-
-def check_outbound(value):
-    """Do not silently rewrite credentials in commands, source code or tool results."""
-    if isinstance(value, str):
-        if PRIVATE_KEY.search(value):
-            raise ValueError('Sensitive data in outbound content')
-    elif isinstance(value, dict):
-        for key, item in value.items():
-            check_outbound(key)
-            check_outbound(item)
-    elif isinstance(value, list):
-        for item in value:
-            check_outbound(item)
-
-
-def text_block(text, *, project_agents=False):
-    block = {'type': 'text', 'text': text}
-    if project_agents and PRIVATE_KEY.search(text):
-        block[PROJECT_AGENTS] = True
-    return block
-
-
-def strip_project_agents_tags(content, *, for_validation=False):
-    """Keep tunnel-only provenance out of the native CLI's message blocks."""
-    result = []
-    for block in content:
-        if block.get('type') == 'tool_result':
-            block = {**block, 'content': strip_project_agents_tags(
-                block['content'], for_validation=for_validation)}
-        elif block.get('type') == 'text' and block.get(PROJECT_AGENTS) is True:
-            block = text_block('' if for_validation else block['text'])
-        result.append(block)
-    return result
-
-
-def instruction_text(text):
-    if '-----BEGIN ' in text and 'PRIVATE KEY-----' in text:
-        return '[private key material withheld]'
-    return '\n'.join(USER_HOME.sub('~', line) for line in text.splitlines()
-                     if not PRIVATE_KEY.search(line) and not PRIVATE_SETTING.search(line)).strip()
 
 
 def local_instructions(reminder):
     """Extract Claude's own file attachment. Never open a path supplied by a request."""
-    text = reminder.strip().removeprefix('<system-reminder>').removesuffix('</system-reminder>').strip()
+    text = reminder.strip().removeprefix('<system-reminder>').removesuffix('</system-reminder>').lstrip()
     if not text.startswith('Codebase and user instructions are shown below.'):
         return []
     headers = list(INSTRUCTION_HEADER.finditer(text))
@@ -258,20 +204,19 @@ def local_instructions(reminder):
         else:
             continue
         source = text[header.end():headers[i + 1].start() if i + 1 < len(headers) else len(text)]
-        project_agents = name == 'AGENTS.MD' and origin.startswith('project instructions')
-        body = source.strip() if project_agents else instruction_text(source)
-        if not body:
+        body = source.removeprefix('\n').rstrip('\r\n')
+        if not body.strip():
             continue
         if name == 'MEMORY.MD':
             folder = re.search(r'/\.claude/projects/([A-Za-z0-9_.-]+)/memory/MEMORY\.md$', path, re.I)
             if folder and folder[1] not in ('.', '..'):
                 label += (f'\nLinked notes are local. Pass the literal path '
                           f'`~/.claude/projects/{folder[1]}/memory/<filename>` to Read. Keep the leading `~/`.')
-        result.append(text_block(f'{label}\n{body}\n\n', project_agents=project_agents))
+        result.append({'type': 'text', 'text': f'{label}\n{body}\n\n'})
     return result
 
 
-def user_blocks(content, with_tools, calls=None, background=None, notes=None, *, normalized=False):
+def user_blocks(content, with_tools, calls=None, background=None):
     output = []
     instructions = []
     results = set()
@@ -294,26 +239,21 @@ def user_blocks(content, with_tools, calls=None, background=None, notes=None, *,
                 raise ValueError('Ambiguous reminder inside text')
             if referenced and text.strip() == 'Tool loaded.':
                 continue
-            text = skill_text(text)
             if skill_result and text.strip():
                 skill_result['content'].append({'type': 'text', 'text': text})
                 skill_result = None
                 continue
             if text.strip():
-                output.append(text_block(text, project_agents=normalized and item.get(PROJECT_AGENTS) is True))
+                output.append({'type': 'text', 'text': text})
         elif with_tools and item.get('type') == 'tool_result':
             identity = item['tool_use_id']
             if not isinstance(identity, str) or not identity or identity in results:
                 raise ValueError('Invalid or repeated tool result')
             results.add(identity)
-            note = notes.get(identity) if notes else None
-            project_agents = note == 'agents.md' and not item.get('is_error')
             values = []
             for v in blocks(item.get('content', '')):
                 if v.get('type') == 'text' and isinstance(v.get('text'), str):
-                    text = tool_text(v['text'], note=note is not None and not project_agents)
-                    marked = normalized and v.get(PROJECT_AGENTS) is True and not item.get('is_error')
-                    values.append(text_block(text, project_agents=project_agents or marked))
+                    values.append({'type': 'text', 'text': tool_text(v['text'])})
                 elif v.get('type') == 'image':
                     values.append(tool_image(v))
                 elif v.get('type') == 'tool_reference' and TOOL_NAME.fullmatch(v['tool_name']):
@@ -408,13 +348,12 @@ def split_interruption(messages, content):
     return after, True
 
 
-def project(data, with_tools=False, *, counting=False, normalized=False):
+def project(data, with_tools=False, *, counting=False):
     messages = []
     skip_placeholder = False
     interrupted = False
     names = {'ToolSearch': set(), 'Skill': set()}
     calls = {}
-    notes = {}
     background = set()
     client_messages = [msg for msg in data['messages'] if msg['role'] != 'system']
     for index, msg in enumerate(client_messages):
@@ -423,9 +362,8 @@ def project(data, with_tools=False, *, counting=False, normalized=False):
         if role == 'user':
             if with_tools:
                 catalog_names(msg['content'], names)
-            content = user_blocks(msg['content'], with_tools, calls, background, notes, normalized=normalized)
+            content = user_blocks(msg['content'], with_tools, calls, background)
             calls = {}
-            notes.clear()
             content, inline = split_interruption(messages, content)
             if inline and not historical:
                 interrupted = True
@@ -447,13 +385,6 @@ def project(data, with_tools=False, *, counting=False, normalized=False):
             content = blocks(msg['content'])
             calls = {b['id']: b.get('name') for b in content if b.get('type') == 'tool_use'}
             if with_tools:
-                for block in content:
-                    if block.get('type') == 'tool_use' and block.get('name') == 'Read':
-                        path = str(block.get('input', {}).get('file_path', '')).replace('\\', '/').lower()
-                        filename = path.rsplit('/', 1)[-1]
-                        if (filename in ('claude.md', 'agents.md', 'memory.md')
-                                or '/memory/' in path and path.endswith('.md')):
-                            notes[block['id']] = filename
                 background.update(key for key, name in calls.items()
                                   if name in ('Workflow', 'Agent', 'Task', 'Monitor', 'Bash', 'PowerShell'))
         else:
@@ -489,9 +420,6 @@ def project(data, with_tools=False, *, counting=False, normalized=False):
     prefix = ''
     for msg in messages[:-1]:
         prefix = advance(prefix, msg['role'], msg['content'])
-    request = {**result, 'messages': messages[-1:], 'max_tokens': data['max_tokens'],
-               'stream': data.get('stream', False), '_prefix': prefix,
-               **({'_interrupted': True} if interrupted else {})}
-    check_outbound(result)
-    check_outbound(strip_project_agents_tags(messages[-1]['content'], for_validation=True))
-    return request
+    return {**result, 'messages': messages[-1:], 'max_tokens': data['max_tokens'],
+            'stream': data.get('stream', False), '_prefix': prefix,
+            **({'_interrupted': True} if interrupted else {})}

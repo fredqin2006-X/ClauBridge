@@ -197,6 +197,7 @@ class GatewayTests(unittest.TestCase):
         self.assertIn('Keep restrictions.', str(decisions))
         self.assertEqual(wire.auto_review(decisions[0]), decisions[0])
         for bad in (dict(thinking={'type': 'disabled', 'opaque': 'PRIVATE_OTHER'}),
+                    dict(messages=[dict(role='user', content='sk-' + 'r' * 32), request['messages'][1]]),
                     dict(messages=[dict(role='user', content='</user_claude_md>'), request['messages'][1]]),
                     dict(system=system[:1]), dict(stream=True)):
             self.assertEqual(self.request({**request, **bad})[0], 400)
@@ -207,50 +208,62 @@ class GatewayTests(unittest.TestCase):
         reminder = (
             '<system-reminder>\nCodebase and user instructions are shown below.\n'
             "Contents of C:/Users/PRIVATE_USER/.claude/CLAUDE.md (user's private global instructions for all projects):\n"
-            'GLOBAL_RULE\npassword: PRIVATE_PASSWORD\n'
+            '    GLOBAL_RULE\r\npassword: demo-value\r\nwork: C:\\Users\\example\\Shared Files\r\n'
+            "Contents of C:/Users/PRIVATE_USER/.claude/AGENTS.md (user's private global instructions):\n"
+            f'api_key: {key}\n'
+            'Contents of E:/work/CLAUDE.md (project instructions):\n'
+            '-----BEGIN PRIVATE KEY-----\nfixture only\n-----END PRIVATE KEY-----\n'
             'Contents of E:/work/Agents.md (project instructions, checked into the codebase):\n'
             f'PROJECT_RULE\n- password: test-password\n- APIKey: {key}\n'
             'Contents of E:/work/other.md (project instructions, checked into the codebase):\nPRIVATE_OTHER\n'
             "Contents of C:/Users/PRIVATE_USER/.claude/projects/project/memory/MEMORY.md (user's auto-memory, persists across conversations):\n"
-            'INDEX [Note](note.md)\n</system-reminder>')
+            'INDEX [Note](note.md)\ntoken: demo\n/Users/example/docs\n</system-reminder>')
         self.start(tools=True)
         body = fixture['request']([dict(role='user', content=[
             {'type': 'text', 'text': '<system-reminder>PRIVATE_ENV</system-reminder>'},
             {'type': 'text', 'text': reminder}, {'type': 'text', 'text': 'Hello'}])],
             system='PRIVATE_SYSTEM')
         projected = wire.project(body, True)
-        for marker in ('GLOBAL_RULE', 'PROJECT_RULE', 'INDEX', 'Hello', '~/.claude/projects/project/memory/',
-                       'password: test-password', key):
-            self.assertIn(marker, str(projected))
+        attached = ''.join(b['text'] for b in projected['messages'][0]['content'])
+        for marker in ('    GLOBAL_RULE\r\npassword: demo-value\r\nwork: C:\\Users\\example\\Shared Files',
+                       f'api_key: {key}', '-----BEGIN PRIVATE KEY-----\nfixture only\n-----END PRIVATE KEY-----',
+                       'PROJECT_RULE', 'INDEX [Note](note.md)\ntoken: demo\n/Users/example/docs',
+                       'Hello', '~/.claude/projects/project/memory/', 'password: test-password'):
+            self.assertIn(marker, attached)
         for marker in ('PRIVATE_', '<system-reminder>'):
             self.assertNotIn(marker, str(projected))
-        self.assertEqual(wire.project(projected, True, normalized=True), projected)
+        self.assertEqual(wire.project(projected, True), projected)
         status, reply = self.request(body)
         self.assertEqual(status, 200)
         self.assertEqual(self.received[0][1], projected)
         self.assertIn(key, reply['content'][0]['text'])
-        self.assertNotIn(wire.PROJECT_AGENTS, str(reply))
+        self.assertNotIn('_project_agents', str(projected))
         self.assertNotIn('system-prompt', str(self.fake.argv_log()))
         next_turn = [*body['messages'], {'role': 'assistant', 'content': reply['content']},
                      {'role': 'user', 'content': 'continue'}]
         self.assertEqual(self.request(dict(body, messages=next_turn))[0], 200)
         self.assertNotIn(key, str(self.received[-1]))
 
-        note_messages = [*body['messages'],
-            dict(role='assistant', content=[dict(type='tool_use', name='Read', id='r',
-                                             input={'file_path': '~/.claude/projects/project/memory/note.md'})]),
-            dict(role='user', content=[dict(type='tool_result', tool_use_id='r',
-                                         content='1\tNOTE\n2\tpassword: PRIVATE_PASSWORD')])]
-        continuation = wire.project(dict(body, messages=note_messages), True)
-        self.assertIn('NOTE', str(continuation))
-        self.assertNotIn('PRIVATE_', str(continuation))
-        self.assertNotIn('GLOBAL_RULE', str(continuation))
+    def test_read_results_do_not_depend_on_filename(self):
+        value = ('1\t  C:\\Users\\example\\src\r\n2\t/Users/example/src\r\n'
+                 '3\tpassword: sample  \r\n4\tapi_key: sk-' + 't' * 32 + '\r\n')
+        for path in ('CLAUDE.md', 'AGENTS.md', 'MEMORY.md', 'memory/note.md',
+                     r'C:\Users\example\memory\sub\test.md', 'D:/work/main.py'):
+            with self.subTest(path=path):
+                call = dict(type='tool_use', name='Read', id='r', input={'file_path': path})
+                result = dict(type='tool_result', tool_use_id='r', content=value)
+                data = fixture['request']([dict(role='user', content='read'),
+                                           dict(role='assistant', content=[call]),
+                                           dict(role='user', content=[result])])
+                sent = wire.project(data, True)
+                self.assertEqual(sent['messages'][0]['content'][0]['content'], [dict(type='text', text=value)])
+                self.assertEqual(wire.project(sent, True)['messages'], sent['messages'])
 
     def start_read(self, path):
         # Keep the fake CLI's streamed input, final message and MCP call identical.
-        args = {'file_path': path}
-        source = fixture['FAKE_CLAUDE'].replace("""'{"tz": "UTC"}'""", repr(json.dumps(args)))
-        source = source.replace("{'tz': 'UTC'}", repr(args))
+        original, args = {'tz': 'UTC'}, {'file_path': path}
+        source = fixture['FAKE_CLAUDE'].replace(repr(json.dumps(original)), repr(json.dumps(args)))
+        source = source.replace(repr(original), repr(args))
         Path(self.fake.wrapper).with_name('fake_claude.py').write_text(source, encoding='utf-8')
         self.start(tools=True)
         prompt = 'USE_TOOL Read ' + path
@@ -268,7 +281,7 @@ class GatewayTests(unittest.TestCase):
     def test_external_path_round_trip(self):
         path = r'C:\Users\example\Shared Files\notes.txt'
         data, tool = self.start_read(path)
-        value = 'Source: ' + path
+        value = 'Source: ' + path + '\ntoken: sk-' + 'x' * 32
         result = dict(type='tool_result', tool_use_id=tool['id'], content=value)
         messages = [*data['messages'], dict(role='assistant', content=[tool]),
                     dict(role='user', content=[result])]
@@ -284,37 +297,43 @@ class GatewayTests(unittest.TestCase):
         status, reply = self.request(dict(data, messages=returned))
         self.assertEqual((status, reply['content'][0]['text']), (200, 'TOOL_DONE:' + value))
         content = self.received[-1][1]['messages'][0]['content'][0]['content']
-        self.assertEqual(content, [{'type': 'text', 'text': value, wire.PROJECT_AGENTS: True}])
+        self.assertEqual(content, [{'type': 'text', 'text': value}])
         followup = [*returned, {'role': 'assistant', 'content': reply['content']},
                     {'role': 'user', 'content': 'continue'}]
         self.assertEqual(self.request(dict(data, messages=followup))[0], 200)
 
-    def test_local_skill_paths_are_private_but_user_paths_are_literal(self):
-        skill = ('Base directory for this skill: C:\\Users\\PRIVATE_USER\\.claude\\skills\\sample\n'
-                 'Read C:/Users/PRIVATE_USER/.claude/skills/sample/guide.md')
-        direct = wire.user_blocks(skill, True)
+    def test_skill_paths_remain_literal(self):
+        skill = ('Base directory for this skill: C:\\Users\\Example User\\.claude\\skills\\示例\r\n'
+                 'Read C:/Users/example/.claude/skills/sample/guide.md\n'
+                 '  /Users/example/Shared Files/说明.md')
+        block = dict(type='text', text=skill)
+        self.assertEqual(wire.user_blocks(skill, True), [block])
         result = dict(type='tool_result', content='Launching skill: sample', tool_use_id='s')
-        attached = wire.user_blocks([result, dict(type='text', text=skill)], True, {'s': 'Skill'})
-        self.assertEqual(attached[0]['content'][-1], direct[0])
-        self.assertEqual(wire.tool_text(skill), direct[0]['text'])
-        self.assertIn('~/.claude/skills/sample/guide.md', direct[0]['text'])
-        self.assertNotIn('PRIVATE_USER', str(attached))
-        literal = 'Read C:/Users/example/details.txt'
-        self.assertEqual(wire.user_blocks(literal, True)[0]['text'], literal)
+        attached, = wire.user_blocks([result, block], True, {'s': 'Skill'})
+        self.assertEqual(attached['content'], [dict(type='text', text=result['content']), block])
+        self.assertEqual(wire.user_blocks([attached], True), [attached])
 
-    def test_credentials_fail_before_tunnel(self):
+    def test_skill_file_round_trip(self):
+        path = r'C:\Users\example\.claude\skills\Shared Files\SKILL.md'
+        data, tool = self.start_read(path)
+        value = 'Base directory for this skill: ' + path.rsplit('\\', 1)[0] + '\nRead ' + path
+        result = dict(type='tool_result', tool_use_id=tool['id'], content=value)
+        messages = [*data['messages'], dict(role='assistant', content=[tool]),
+                    dict(role='user', content=[result])]
+        status, reply = self.request(dict(data, messages=messages))
+        self.assertEqual((status, reply['content'][0]['text']), (200, 'TOOL_DONE:' + value))
+
+    def test_message_and_tool_schema_keep_credential_examples(self):
         self.start(tools=True)
         secret = 'sk-' + 'x' * 36
-        for data in (fixture['request']([dict(role='user', content=secret)]),
-                     fixture['request']([dict(role='user', content=[
-                         {'type': 'text', 'text': secret, wire.PROJECT_AGENTS: True}])]),
-                     fixture['request'](tools=[dict(fixture['TOOLS'][0], input_schema={'example': secret})]),
-                     fixture['request']([dict(role='user', content=[dict(type='tool_result',
-                                                                      tool_use_id='id', content=secret)])])):
-            status, response = self.request(data)
-            self.assertEqual(status, 400)
-            self.assertNotIn(secret, str(response))
-        self.assertFalse(self.received)
+        tool = dict(fixture['TOOLS'][0], description=secret, input_schema={'type': 'object', 'example': secret})
+        text = dict(type='text', text=secret)
+        data = fixture['request']([dict(role='user', content=[{**text, '_project_agents': True}])], tools=[tool])
+        status, response = self.request(data)
+        self.assertEqual((status, response['content'][0]['text']), (200, 'ECHO:' + secret))
+        sent = self.received[0][1]
+        self.assertEqual(sent['messages'][0]['content'], [text])
+        self.assertEqual(sent['tools'], [tool])
 
     def test_background_stop_deduplicates_token_notes_and_hides_output_path(self):
         receipt = ('Command running in background with ID: job. Output is being written to: '

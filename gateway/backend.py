@@ -250,7 +250,7 @@ class PrivateHandler(dg.Handler):
         if not isinstance(prefix, str) or (prefix and not re.fullmatch('[0-9a-f]{64}', prefix)):
             raise dg.GatewayError('Invalid history digest.', 400)
         # Reject alternate clients attempting to supply a system prompt or full history.
-        clean = wire.project(data, with_tools=self.server.with_tools, normalized=True)
+        clean = wire.project(data, with_tools=self.server.with_tools)
         clean['_prefix'] = prefix
         interrupted = data.get('_interrupted', False)
         if interrupted is True and prefix:
@@ -285,9 +285,7 @@ class PrivateHandler(dg.Handler):
                 # A new Windows turn can beat the SSH disconnect and checkpoint write.
                 with self.server.finished:
                     self.server.finished.wait_for(lambda: not self.active(scope), timeout=4)
-            native = {**clean, 'messages': [{**clean['messages'][0],
-                                            'content': wire.strip_project_agents_tags(content)}]}
-            response = super().execute_message(native, **options)
+            response = super().execute_message(clean, **options)
             if response['stop_reason'] == 'tool_use':
                 digest = exchange_digest(prefix, content, response)
                 with faithful.lock:

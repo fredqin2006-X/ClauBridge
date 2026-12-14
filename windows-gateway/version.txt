@@ -1,11 +1,11 @@
 VSVersionInfo(
-    ffi=FixedFileInfo(filevers=(1, 0, 2, 0), prodvers=(1, 0, 2, 0)),
+    ffi=FixedFileInfo(filevers=(1, 0, 4, 0), prodvers=(1, 0, 4, 0)),
     kids=[
         StringFileInfo([StringTable('040904b0', [
             StringStruct('ProductName', 'ClauBridge'),
-            StringStruct('ProductVersion', '1.0.2'),
+            StringStruct('ProductVersion', '1.0.4'),
             StringStruct('FileDescription', 'ClauBridge'),
-            StringStruct('FileVersion', '1.0.2.0'),
+            StringStruct('FileVersion', '1.0.4.0'),
             StringStruct('InternalName', 'ClauBridge'),
             StringStruct('OriginalFilename', 'ClauBridge.exe')
         ])]),

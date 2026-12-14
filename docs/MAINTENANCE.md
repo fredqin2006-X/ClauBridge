@@ -1,6 +1,6 @@
 # ClauBridge 维护与发版
 
-适用于 Windows 桌面网关和自管 Ubuntu VPS，基线为 `v1.0.2`。公开仓库只发布 VPS 版。NAS 容器、测试供应商和私有诊断脚本独立维护。两边即便有同名文件，也应逐项比较后移植改动。
+适用于 Windows 桌面网关和自管 Ubuntu VPS，基线为 `v1.0.4`。公开仓库只发布 VPS 版。NAS 容器、测试供应商和私有诊断脚本独立维护。两边即便有同名文件，也应逐项比较后移植改动。
 
 [请求时序](img_claubridge_flow.svg) · [路径与内容过滤](../README.md#路径与内容过滤) · [部署和构建](../windows-gateway/README.md) · [发布检查](#发布检查)
 
@@ -36,9 +36,11 @@
 ### 修改路径或过滤规则
 
 1. `wire.project()` 在普通工具描述前加 `LOCAL_PATH_RULE`。上游 `faithful_desktop.transform_block()` 去掉工具名的 MCP 前缀，保留输入参数。用户指定的项目外绝对路径应能往返。禁止把 VPS 工作目录拼到 Windows 路径前。
-2. `user_blocks()`、`tool_text()`、`skill_text()`、`instruction_text()` 区分正文、工具回执、Skill 和说明附件。避免对整份 JSON 做路径替换。网关不根据消息中的路径主动打开本机文件。
-3. 项目 `AGENTS.md` 附件和成功读取的同名文件有凭据过滤例外。`Read` 只检查文件名，不验证目录归属。`_project_agents` 是隧道内部标记，不能由本机 API 调用者自行声明，也不得传给原生 CLI。改变此行为时同步更新隐私说明和合成凭据测试。
+2. `local_instructions()` 根据附件标题识别文件，保留正文中的配置行、主目录路径与缩进。`user_blocks()` 负责把 Skill 展开文本并入相应的工具结果。它和 `tool_text()` 都应保留首行和正文中的原始路径。用 `test_skill_paths_remain_literal` 和 `test_skill_file_round_trip` 检查两端处理后的文本。网关不根据消息中的路径主动打开本机文件。
+3. 普通消息、工具定义与结果不做凭据匹配。仅 `auto_review()` 对独立审核文本使用 `REVIEW_CREDENTIAL`。联调使用合成凭据，避免携带真实配置。重点检查 `test_message_and_tool_schema_keep_credential_examples`、`test_read_results_do_not_depend_on_filename` 和 `test_sdk_review_drops_billing_and_private_context`。
 4. `advance()` 的规范化规则参与两端历史摘要。调整任一端前评估已存在的会话、挂起调用和版本混用。用 `test_external_path_round_trip`、`test_read_agents_keeps_credentials_and_checkpoint` 及完整网关测试验证。
+
+`v1.0.3` 仅在本地构建，仍会改写 Skill 路径。公开版 `v1.0.4` 移除了路径改写和旧的 `_project_agents` 隧道标记。旧后端可能拒绝含凭据或原始 Skill 路径的请求，新后端也会拒绝携带旧标记的请求。按[升级说明](../windows-gateway/README.md#升级到-v104)成对更新，回滚时也应配套切换。涉及内容变化的旧会话可能出现 409，保留摘要校验并新开会话。
 
 ### 修改构建或上游
 
