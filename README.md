@@ -45,6 +45,20 @@ ClauBridge 基于 Safe Code 的 `feat/faithful-desktop-proxy` 分支，固定使
 
 ## Anthropic 账号风险
 
-Safe Code 原版忠实代理把客户端系统提示、工具定义和历史作为权威输入，并通过远端原生 Claude Code 执行推理。ClauBridge 在这个基础上增加了本地兼容 API、内容重建和远端续接。使用 Anthropic 订阅登录 VPS 时，这些请求仍消耗登录账号的用量。将本机 API 暴露给其他应用、代其他用户中转，或在普通个人用法之外进行自动化和并发调用，都会增加需要核对的使用条款和账号限制风险。两个项目均受所用账号和接入方式的条款约束，目前没有可验证的证据可以量化两者的账号限制概率。[Safe Code 原版实现](https://github.com/MiKoChanCCC/safe-code/blob/cca93d6fa4aebf7eb2317f998fb362cba4965350/src/SafeCode.Core/Remote/faithful_desktop.py)
+### 个人自用
 
-Anthropic 的说明区分了用户本人登录未修改的 Claude Code 与第三方开发者替用户转接个人订阅请求。对于集成产品、共享服务或自动化，请核对适用条款，使用获准的 Claude API 密钥或受支持的云服务商。账号限制或停用由 Anthropic 按适用条款决定，内容清洗无法降低或预测此风险。[Claude Code 合规说明](https://code.claude.com/docs/en/legal-and-compliance) · [Anthropic 消费者条款](https://www.anthropic.com/legal/consumer-terms)
+这里的自用指你在自己的 VPS 上用个人订阅登录 Claude Code，仅由本人通过本机客户端交互使用。你可以给自己的编辑器和桌面客户端分别签发本机密钥。它们共用同一个 VPS 后端，模型用量都计入远端登录的账号。
+
+Anthropic 允许用户用自己的订阅登录未经修改的 Claude Code。ClauBridge 在[上游代理](https://github.com/MiKoChanCCC/safe-code/blob/cca93d6fa4aebf7eb2317f998fb362cba4965350/src/SafeCode.Core/Remote/faithful_desktop.py)的基础上增加了本机兼容 API，供其他客户端发起请求。**官方文档没有明确说明这种个人转发方式是否获准。** 即使仅限本人使用，也无法保证账号不会受限。
+
+### 多人共享、产品集成与自动化
+
+| 场景 | 风险与要求 |
+| --- | --- |
+| 多人共享 | 如果朋友或同事通过网关使用你的个人订阅，即使每人持有不同的本机密钥，仍在共用同一账号。消费者条款禁止将个人账号提供给他人使用，免费共享也受此限制。 |
+| 产品或服务集成 | 第三方开发者不得用个人订阅凭据代用户转发请求。为应用接入 Claude 能力时，应使用 Claude Console 签发的 API 密钥或受支持的云服务商。若在产品中托管原版 Claude Code，还需遵守托管条件，由每位用户自行认证。 |
+| 无人值守自动化 | 即使只为自己运行定时脚本、机器人或批处理，消费者条款也要求使用 Anthropic API 密钥或取得明确许可。ClauBridge 签发的本机密钥只用于网关鉴权。 |
+
+Anthropic 可依据适用条款限制或停用账号。没有可靠数据可用于比较 ClauBridge 与 Safe Code 的账号受限概率，也没有证据表明内容清洗能降低这种风险。
+
+[Claude Code 合规说明](https://code.claude.com/docs/en/legal-and-compliance) · [Anthropic 消费者条款第 2、3、12 节](https://www.anthropic.com/legal/consumer-terms)
