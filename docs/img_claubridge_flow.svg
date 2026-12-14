@@ -1,0 +1,132 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 816" width="1000" height="816"
+     role="img" aria-labelledby="title desc" lang="zh-CN">
+  <title id="title">ClauBridge 请求与本机工具调用时序</title>
+  <desc id="desc">从上往下读。Windows 客户端发消息到回环网关，网关经 SSH 访问 VPS 的 Unix Socket，远端 Claude Code 请求模型。需要工具时客户端按本机权限执行，返回工具结果。远端核对后续接，最终响应沿原路返回。令牌估算留在本机，独立审核另走第三方 HTTPS 端点。</desc>
+  <style>
+    text { font-family: "Segoe UI", "Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", sans-serif; fill: #162e46; text-anchor: middle; font-size: 19px }
+    .zone { font-size: 17px; font-weight: 600; fill: #42637d }
+    .actor { font-size: 22px; font-weight: 700 }
+    .small { font-size: 16px; fill: #466179 }
+    .label { font-weight: 600 }
+    .step { font-size: 18px; fill: white; font-weight: 700 }
+    .start { text-anchor: start }
+    .in { stroke: #1e61b9; stroke-width: 3; marker-end: url(#blue) }
+    .out { stroke: #087b69; stroke-width: 3; marker-end: url(#green) }
+    .tool { stroke: #ae531e; stroke-width: 3; marker-end: url(#orange) }
+  </style>
+  <defs>
+    <marker id="blue" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="5" markerHeight="5" orient="auto">
+      <path d="M0 0 10 5 0 10Z" fill="#1e61b9"/>
+    </marker>
+    <marker id="orange" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="5" markerHeight="5" orient="auto">
+      <path d="M0 0 10 5 0 10Z" fill="#ae531e"/>
+    </marker>
+    <marker id="green" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="5" markerHeight="5" orient="auto">
+      <path d="M0 0 10 5 0 10Z" fill="#087b69"/>
+    </marker>
+  </defs>
+  <rect width="1000" height="816" rx="14" fill="#ffffff"/>
+  <rect x="1" y="1" width="998" height="814" rx="13" fill="none" stroke="#cbd9e6" stroke-width="2"/>
+
+  <!-- The two Windows processes share a host. -->
+  <rect x="18" y="18" width="470" height="132" rx="10" fill="#eaf3ff"/>
+  <rect x="502" y="18" width="244" height="132" rx="10" fill="#e5f6f3"/>
+  <rect x="760" y="18" width="222" height="132" rx="10" fill="#f0eefc"/>
+  <g class="zone">
+    <text x="253" y="45" class="zone">Windows 本机</text>
+    <text x="624" y="45" class="zone">自管 Ubuntu VPS</text>
+    <text x="871" y="45" class="zone">推理服务</text>
+  </g>
+  <g fill="none" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round">
+    <g stroke="#1e61b9">
+      <rect x="114" y="58" width="28" height="19" rx="3"/>
+      <path d="M128 77v6m-8 0h16m-16-19 4 4-4 4m8 0h6"/>
+      <path d="M357 80v-6a15 15 0 0 1 30 0v6m-30-6h30m-25 0v6m20-6v6m-10-20v14m-9-11v11m18-11v11"/>
+    </g>
+    <g stroke="#087b69">
+      <rect x="609" y="57" width="30" height="11" rx="3"/>
+      <rect x="609" y="72" width="30" height="11" rx="3"/>
+      <path d="M615 62.5h1m0 15h-1m9-15h9m-9 15h9"/>
+    </g>
+    <path stroke="#6653aa" d="M871 56 888 65 871 74 854 65ZM854 71 871 80 888 71M854 77 871 86 888 77"/>
+  </g>
+  <path stroke="#bed3eb" d="M250 60v74"/>
+  <text x="128" y="110" class="actor">兼容客户端</text>
+  <text x="128" y="135" class="small">Claude Code / Desktop</text>
+  <text x="372" y="110" class="actor">ClauBridge</text>
+  <text x="372" y="135" class="small">127.0.0.1:18643</text>
+  <text x="624" y="110" class="actor">忠实代理</text>
+  <text x="624" y="135" class="small">远端 Claude Code</text>
+  <text x="871" y="110" class="actor">模型服务</text>
+  <text x="871" y="135" class="small">生成文本或工具调用</text>
+
+  <path d="M128 150V670M372 150V670M624 150V670M871 150V670"
+        stroke="#a0b7cc" fill="none" stroke-width="2" stroke-dasharray="5 6"/>
+  <circle cx="54" cy="207" r="18" fill="#1e61b9"/>
+  <text x="54" y="213" class="step">1</text>
+  <text x="250" y="191" class="label">发送消息</text>
+  <text x="498" y="191" class="label">SSH 加密转发</text>
+  <text x="748" y="191" class="label">请求推理</text>
+  <path d="M128 207H365" class="in"/>
+  <path d="M372 207H617" class="in"/>
+  <path d="M624 207H864" class="in"/>
+  <text x="250" y="234" class="small">本机密钥 · /v1/messages</text>
+  <text x="498" y="234" class="small">重建请求 → 私有 api.sock</text>
+  <text x="748" y="234" class="small">新建或续接会话</text>
+
+  <!-- Optional round trip. -->
+  <rect x="18" y="261" width="964" height="306" rx="10" fill="#fff8ed" fill-opacity=".88" stroke="#e9bf8b" stroke-dasharray="7 4"/>
+  <path d="M128 304V566M372 304V566M624 304V566M871 304V566"
+        stroke="#cfbca3" fill="none" stroke-width="2" stroke-dasharray="5 6"/>
+  <text x="40" y="291" class="start label" style="fill:#944419">仅在需要工具时执行 · 可重复多轮</text>
+  <circle cx="54" cy="351" r="18" fill="#ae531e"/>
+  <text x="54" y="357" class="step">2</text>
+  <text x="250" y="335" class="label">转交工具参数</text>
+  <text x="498" y="335" class="label">返回 tool_use</text>
+  <text x="748" y="335" class="label">请求调用工具</text>
+  <path d="M871 351H631" class="tool"/>
+  <path d="M624 351H379" class="tool"/>
+  <path d="M372 351H135" class="tool"/>
+
+  <circle cx="54" cy="418" r="18" fill="#ae531e"/>
+  <text x="54" y="424" class="step">3</text>
+  <rect x="96" y="380" width="390" height="76" rx="8" stroke="#eac49c" fill="white"/>
+  <text x="291" y="410" class="label">客户端按本机授权执行</text>
+  <text x="291" y="437" class="small">例如用 Read 读取获批的项目外文件</text>
+  <rect x="514" y="380" width="390" height="76" rx="8" stroke="#eac49c" fill="white"/>
+  <text x="709" y="410" class="label">远端等待工具结果</text>
+  <text x="709" y="437" class="small">记录待回填的工具 ID 和会话检查点</text>
+
+  <circle cx="54" cy="514" r="18" fill="#ae531e"/>
+  <text x="54" y="520" class="step">4</text>
+  <text x="250" y="498" class="label">回填 tool_result</text>
+  <text x="498" y="498" class="label">转发本轮结果</text>
+  <text x="748" y="498" class="label">继续推理</text>
+  <path d="M128 514H365" class="tool"/>
+  <path d="M372 514H617" class="tool"/>
+  <path d="M624 514H864" class="tool"/>
+  <text x="250" y="541" class="small">使用原工具 ID</text>
+  <text x="498" y="541" class="small">附带历史摘要</text>
+  <text x="748" y="541" class="small">核对会话、摘要和工具 ID</text>
+
+  <circle cx="54" cy="621" r="18" fill="#087b69"/>
+  <text x="54" y="627" class="step">5</text>
+  <text x="250" y="605" class="label">客户端显示回答</text>
+  <text x="498" y="605" class="label">经 SSH 原路返回</text>
+  <text x="748" y="605" class="label">生成回答</text>
+  <path d="M871 621H631" class="out"/>
+  <path d="M624 621H379" class="out"/>
+  <path d="M372 621H135" class="out"/>
+  <text x="250" y="650" class="small">SSE 事件流或 JSON</text>
+  <text x="498" y="650" class="small">网关统计用量</text>
+  <text x="748" y="650" class="small">远端保存会话检查点</text>
+
+  <rect x="18" y="688" width="964" height="109" rx="10" fill="#f0f5fa"/>
+  <g class="label">
+    <text x="117" y="728" class="label">令牌估算</text>
+    <text x="117" y="770" class="label">独立审核</text>
+  </g>
+  <path d="M203 707v73" stroke="#c3d2e2" stroke-width="2"/>
+  <text x="230" y="728" class="start">/v1/messages/count_tokens 在 Windows 本机完成，不经 SSH。</text>
+  <text x="230" y="770" class="start">识别出的审核请求经 VPS 转给第三方 HTTPS 端点，与主对话分开。</text>
+</svg>

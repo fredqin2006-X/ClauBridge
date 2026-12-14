@@ -1,5 +1,7 @@
 # ClauBridge 桌面版
 
+[维护与发版检查](../docs/MAINTENANCE.md) · [持续重连排查](../docs/MAINTENANCE.md#持续重连)
+
 下载或按下文构建 Windows x64 ZIP。完整解压后双击 `ClauBridge\ClauBridge.exe`，请将 `_internal` 文件夹与 EXE 放在一起。[下载最新版](https://github.com/fredqin2006-X/ClauBridge/releases/latest)
 
 ## 使用
@@ -55,8 +57,26 @@ Set-Location windows-gateway
 uv venv --python 3.12 .venv
 uv pip install -r requirements.txt
 npm install --ignore-scripts --no-save --no-package-lock --no-audit --no-fund lucide-static@0.468.0
-.\.venv\Scripts\python.exe -B -X utf8 build.py
-.\.venv\Scripts\python.exe -B -X utf8 -m unittest -v test_desktop test_management
 ```
+
+执行[发布前的离线检查](../docs/MAINTENANCE.md#发布检查)后，在同一目录构建并测试。以下命令使用默认输出目录。若指定了 `SCFD_DIST`，请将 `$dist` 指向实际输出目录。
+
+```powershell
+$dist = '..\release'
+.\.venv\Scripts\python.exe -B -X utf8 build.py
+if ($LASTEXITCODE) { throw 'Build failed' }
+$check = Join-Path $dist ("verify-" + [guid]::NewGuid())
+Expand-Archive -LiteralPath (Join-Path $dist 'ClauBridge-windows-x64.zip') -DestinationPath $check
+$previousOps = $env:SCFD_TEST_OPS
+try {
+    $env:SCFD_TEST_OPS = (Resolve-Path "$check\ClauBridge\_internal\ops\ClauBridgeManager.exe" -ErrorAction Stop).Path
+    .\.venv\Scripts\python.exe -B -X utf8 -m unittest -v test_desktop test_management
+    if ($LASTEXITCODE) { throw 'Desktop or management regression' }
+} finally {
+    $env:SCFD_TEST_OPS = $previousOps
+}
+```
+
+测试完成后可以清理本次 `$check` 解压目录。`build.py` 的管理程序在打包临时目录生成，构建结束后只随 ZIP 保留。设置 `SCFD_TEST_OPS` 可确保测试使用本次构建的管理程序。
 
 `app.py` 负责原生窗口、系统托盘和单实例唤回。`engine.py` 复用 `../gateway` 的传输和请求处理，按密钥鉴权并统计流式用量。`store.py` 管理本地配置、密钥和记录。`management.py` 通过私有进程管道调用 `manager` 下的独立管理组件。构建复用同级 `safe-code-faithful-proxy-sourcecode`，由 `build_remote.py` 裁剪远程脚本，不修改上游源码。部署与维护测试使用临时目录和模拟服务，EXE 自检不连接真实服务器。

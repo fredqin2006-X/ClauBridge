@@ -246,17 +246,37 @@ class GatewayTests(unittest.TestCase):
         self.assertNotIn('PRIVATE_', str(continuation))
         self.assertNotIn('GLOBAL_RULE', str(continuation))
 
-    def test_read_agents_keeps_credentials_and_checkpoint(self):
-        source = fixture['FAKE_CLAUDE'].replace('"tz": "UTC"', '"file_path": "./Agents.md"')
-        source = source.replace("'tz': 'UTC'", "'file_path': './Agents.md'")
+    def start_read(self, path):
+        # Keep the fake CLI's streamed input, final message and MCP call identical.
+        args = {'file_path': path}
+        source = fixture['FAKE_CLAUDE'].replace("""'{"tz": "UTC"}'""", repr(json.dumps(args)))
+        source = source.replace("{'tz': 'UTC'}", repr(args))
         Path(self.fake.wrapper).with_name('fake_claude.py').write_text(source, encoding='utf-8')
         self.start(tools=True)
-        data = fixture['request']([{'role': 'user', 'content': 'USE_TOOL'}],
+        prompt = 'USE_TOOL Read ' + path
+        data = fixture['request']([{'role': 'user', 'content': prompt}],
                                   tools=[{**fixture['TOOLS'][0], 'name': 'Read'}])
         status, reply = self.request(data)
         self.assertEqual(status, 200)
+        sent = self.received[-1][1]
+        self.assertEqual(sent['messages'][0]['content'], [{'type': 'text', 'text': prompt}])
+        self.assertTrue(sent['tools'][0]['description'].startswith(wire.LOCAL_PATH_RULE))
         tool, = reply['content']
-        self.assertEqual(tool['input'], {'file_path': './Agents.md'})
+        self.assertEqual(tool['input'], args)
+        return data, tool
+
+    def test_external_path_round_trip(self):
+        path = r'C:\Users\example\Shared Files\notes.txt'
+        data, tool = self.start_read(path)
+        value = 'Source: ' + path
+        result = dict(type='tool_result', tool_use_id=tool['id'], content=value)
+        messages = [*data['messages'], dict(role='assistant', content=[tool]),
+                    dict(role='user', content=[result])]
+        status, reply = self.request(dict(data, messages=messages))
+        self.assertEqual((status, reply['content'][0]['text']), (200, 'TOOL_DONE:' + value))
+
+    def test_read_agents_keeps_credentials_and_checkpoint(self):
+        data, tool = self.start_read('D:/outside/Agents.md')
         value = '1\tpassword: test-password\n2\tapiKey: sk-' + 'b' * 32
         result = {'type': 'tool_result', 'tool_use_id': tool['id'], 'content': value}
         history = [*data['messages'], {'role': 'assistant', 'content': [tool]}]
