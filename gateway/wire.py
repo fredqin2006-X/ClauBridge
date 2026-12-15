@@ -16,6 +16,11 @@ REMOTE = (Path(__file__).resolve().parents[1] / 'safe-code-faithful-proxy-source
 MAX_BODY = 64 * 1024 * 1024
 SESSION = 'x-claude-code-session-id'
 AGENT = 'x-claude-code-agent-id'
+COMPACT_HEADER = 'x-claubridge-summary-sha256'
+COMPACT_REQUEST = re.compile(
+    r'\s*CRITICAL:\s*Respond with TEXT ONLY\.\s*Do NOT call any tools\.', re.I)
+SUMMARY_RESPONSE = re.compile(
+    r'\s*(?:<analysis>.*?</analysis>\s*)?<summary>(.*?)</summary>\s*\Z', re.S)
 REMINDER_OPEN = '<system-reminder>'
 REMINDER_CLOSE = '</system-reminder>'
 REMINDER_START = re.compile(r'\s*<system-reminder>')
@@ -36,6 +41,15 @@ INSTRUCTION_HEADER = re.compile(r'^Contents of ([^\r\n]+?) \(([^\r\n]+)\):[ \t]*
 LOCAL_PATH_RULE = ('This tool runs on the Windows client. Use project-relative paths or literal '
                    '~/.claude/... paths with forward slashes. Never expand ~ or prepend the server '
                    'working directory. In Git Bash leave the leading ~/ unquoted.')
+TOOL_HINTS = {
+    'Bash': 'Start in the project directory. Avoid redundant cd, prefer forward slashes and scope large outputs.',
+    'Read': 'For large files, locate relevant sections first and use offset and limit. Reuse unchanged results.',
+}
+SDK_PATH_DESCRIPTIONS = {
+    'Read': 'The absolute path to the file to read',
+    'Edit': 'The absolute path to the file to modify',
+    'Write': 'The absolute path to the file to write (must be absolute, not relative)',
+}
 IMAGE_MEDIA_TYPES = frozenset(('image/jpeg', 'image/png', 'image/gif', 'image/webp'))
 IMAGE_COORDINATES = re.compile(
     r'\[Image:\s*original\s+\d+\s*[x\u00d7]\s*\d+,\s*displayed at\s+'
@@ -109,6 +123,21 @@ def blocks(content):
     if not isinstance(content, list) or not all(isinstance(b, dict) for b in content):
         raise ValueError('Invalid content')
     return content
+
+
+def is_compaction(content):
+    if not content or any(b['type'] != 'text' for b in content):
+        return False
+    text = ''.join(b['text'] for b in content)
+    return bool(COMPACT_REQUEST.match(text) and '<summary>' in text.lower()
+                and 'create a detailed summary of the conversation' in text.lower())
+
+
+def summary_text(text):
+    match = SUMMARY_RESPONSE.fullmatch(text)
+    if not match and any(tag in text for tag in ('<summary>', '</summary>', '<analysis>', '</analysis>')):
+        return ''
+    return (match[1] if match else text).strip().replace('\r\n', '\n')
 
 
 def auto_review(data):
@@ -534,6 +563,32 @@ def split_interruption(messages, content):
     return after, True
 
 
+def client_paths(tool):
+    name = tool['name']
+    if name not in ('Read', 'Write', 'Edit', 'Bash', 'PowerShell'):
+        return
+    # Native CLI descriptions assume its cwd is the tool host. On the MCP
+    # bridge that directory is on a different machine. Never rewrite arguments.
+    schema = tool.get('input_schema') or {}
+    properties = schema.get('properties') or {}
+    path = properties.get('file_path') or {}
+    if name in SDK_PATH_DESCRIPTIONS and path.get('description') == SDK_PATH_DESCRIPTIONS[name]:
+        field = dict(path, description='Use the project-relative path as given, e.g. ./src/main.py, '
+                                      'or an explicit Windows client path. Never prepend a Linux directory.')
+        tool['input_schema'] = dict(schema, properties=dict(properties, file_path=field))
+    if 'description' not in tool:
+        return
+    description = tool['description']
+    if name == 'Read':
+        description = description.replace('`file_path` must be an absolute path.',
+                                          'Keep project-relative `file_path` values relative.')
+    if not description.startswith(LOCAL_PATH_RULE):
+        hint = TOOL_HINTS.get(name)
+        rule = LOCAL_PATH_RULE + (' ' + hint if hint else '')
+        description = rule + '\n' + description
+    tool['description'] = description
+
+
 def project(data, with_tools=False, *, counting=False, continuity=None):
     messages = []
     skip_placeholder = False
@@ -591,9 +646,7 @@ def project(data, with_tools=False, *, counting=False, continuity=None):
             listed = names.get(tool['name'])
             if listed:
                 tool['description'] = tool.get('description', '') + '\nAvailable names: ' + ', '.join(sorted(listed))
-            if tool['name'] in ('Read', 'Write', 'Edit', 'Bash', 'PowerShell') and 'description' in tool:
-                if not tool['description'].startswith(LOCAL_PATH_RULE):
-                    tool['description'] = LOCAL_PATH_RULE + '\n' + tool['description']
+            client_paths(tool)
     if 'tool_choice' in data:
         choice = data['tool_choice']
         if not isinstance(choice, dict) or choice.get('type') not in ('auto', 'none'):

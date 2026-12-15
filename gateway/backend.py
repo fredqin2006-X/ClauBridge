@@ -1,5 +1,7 @@
 """Single-user Linux entry point for the private tunnel."""
 import argparse
+from contextlib import closing
+import hashlib
 import json
 from contextvars import ContextVar
 from functools import partial
@@ -8,6 +10,7 @@ import os
 from pathlib import Path
 import re
 import socketserver
+import sqlite3
 import sys
 import threading
 from types import SimpleNamespace
@@ -22,6 +25,7 @@ import faithful_desktop as fd
 current_turn = ContextVar('current_turn')
 current_tools = ContextVar('current_tools', default=())
 pending_consume = ContextVar('pending_consume', default=None)
+summary_restart = ContextVar('summary_restart', default=None)
 
 
 def exchange_digest(prefix, content, response):
@@ -33,8 +37,30 @@ class PrivateHistory(dg.DesktopHistory):
     def previous(self, scope, prefix, tail, request_id):
         expected, _, interrupted = current_turn.get()
         previous, cached = super().previous(scope, expected, expected if interrupted else None, request_id)
+        if cached is not None:
+            cached.pop('_compact_summary', None)
         if expected and previous is None and cached is None:
             raise dg.GatewayError('本次请求的历史与远端会话检查点不一致，无法继续原对话。', 409)
+        restart = summary_restart.get()
+        if previous and restart:
+            chat, _, checkpoint = previous
+            checksum, message = restart
+            with closing(sqlite3.connect(self.path)) as db:
+                row = db.execute('SELECT reply FROM turns WHERE chat=? AND scope=? AND expected=?',
+                                 (chat, scope, expected)).fetchone()
+            if not row:
+                raise dg.GatewayError('Missing compaction checkpoint.', 409)
+            reply = json.loads(row[0]) if row[0] else {}
+            if reply.get('_compact_summary'):
+                body = wire.summary_text(''.join(b['text'] for b in reply['content'] if b['type'] == 'text'))
+                if not body or hashlib.sha256(body.encode()).hexdigest() != checksum:
+                    raise dg.GatewayError('Compaction summary mismatch.', 409)
+                # Use only the server's completed reply. Keep the visible client turn
+                # unchanged for history proofs, cached retries and tool continuations.
+                message['content'] = [dict(type='text', text='Previous conversation summary (context only):\n'
+                                          + body + '\n\n'), *message['content']]
+                self.consume(SimpleNamespace(client_id=chat, checkpoint=checkpoint))
+                return None, None
         return previous, cached
 
     def consume(self, conversation):
@@ -44,6 +70,8 @@ class PrivateHistory(dg.DesktopHistory):
     def save(self, conversation, tail, request_id, response):
         prefix, content, _ = current_turn.get()
         conversation.expected = exchange_digest(prefix, content, response)
+        if response.get('stop_reason') == 'end_turn' and wire.is_compaction(content):
+            response = dict(response, _compact_summary=True)
         # A client can cancel before receiving a reply that already finished here.
         super().save(conversation, wire.advance(prefix, 'user', content), request_id, response)
 
@@ -58,6 +86,10 @@ class AdmissionSlots:
         self.slots = slots
 
     def acquire(self, *args, **kwargs):
+        # The result event precedes process exit. Allow the reader to release
+        # a just-completed CLI slot before rejecting an immediate continuation.
+        if kwargs == {'blocking': False} and not args:
+            kwargs = {'timeout': 0.4}
         if not self.slots.acquire(*args, **kwargs):
             return False
         consume = pending_consume.get()
@@ -150,7 +182,7 @@ class BatchBridge:
         catalog = {t['name']: t for t in current_tools.get()}
         with turn.lock:
             if turn.exited or turn.pending.keys() != supplied.keys():
-                raise dg.GatewayError('Tool batch expired or changed before delivery.', 409)
+                raise dg.GatewayError('工具批次已过期或回填的工具编号不匹配。', 409)
             known = {t['name'] for t in turn.tools}
             names = batch.names if batch else {k: call.name for k, call in turn.pending.items()}
         added = {}
@@ -266,6 +298,10 @@ class PrivateHandler(dg.Handler):
         returning_tools = content[0]['type'] == 'tool_result'
         if not scope and (prefix or clean.get('tools') or returning_tools):
             raise dg.GatewayError('Missing session UUID.', 400)
+        summaries = self.headers.get_all(wire.COMPACT_HEADER, [])
+        if summaries and (len(summaries) != 1 or not re.fullmatch('[0-9a-f]{64}', summaries[0])
+                          or not prefix or returning_tools or interrupted):
+            raise dg.GatewayError('Invalid compaction checkpoint.', 400)
         faithful = self.manager.faithful
         # The upstream suggestion detector needs the full conversation, which the relay has hashed.
         if prefix and all(b['type'] == 'text' for b in content):
@@ -280,10 +316,11 @@ class PrivateHandler(dg.Handler):
                     c.scope == scope and c.pending and getattr(c, 'private_digest', None) == prefix
                     for c in faithful.conversations
                 ):
-                    raise dg.GatewayError('Tool result does not match the pending exchange.', 409)
+                    raise dg.GatewayError('工具回填与当前等待中的会话历史不匹配，或工具已过期。', 409)
         token = current_turn.set((prefix, content, interrupted))
         definitions = current_tools.set(clean.get('tools', []))
         checkpoint = pending_consume.set(None)
+        restart = summary_restart.set((summaries[0], clean['messages'][0]) if summaries else None)
         try:
             if interrupted:
                 # A new Windows turn can beat the SSH disconnect and checkpoint write.
@@ -304,6 +341,7 @@ class PrivateHandler(dg.Handler):
                 self.server.finished.notify_all()
             current_tools.reset(definitions)
             pending_consume.reset(checkpoint)
+            summary_restart.reset(restart)
             current_turn.reset(token)
 
     def active(self, scope):

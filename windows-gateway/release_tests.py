@@ -7,8 +7,8 @@ import unittest
 
 HERE = Path(__file__).resolve().parent
 SUITES = {
-    'gateway': (HERE.parent / 'gateway', {'test_gateway': 61}),
-    'windows': (HERE, {'test_desktop': 15, 'test_management': 14, 'test_subscription': 4}),
+    'gateway': (HERE.parent / 'gateway', {'test_gateway': 75}),
+    'windows': (HERE, {'test_desktop': 18, 'test_management': 14, 'test_subscription': 4}),
 }
 
 

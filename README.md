@@ -1,5 +1,9 @@
 # ClauBridge
 
+> [!WARNING]
+> **Claude 订阅额度消耗过快，原因尚未查明。**
+> 使用忠实代理时，少量对话就可能消耗大量 5 小时额度。`v1.1.2` 尚未解决这个问题。运行长任务前，建议先用短任务试跑，并在「用量统计」中查看订阅额度变化。
+
 ClauBridge 是面向 Windows 和自管 Ubuntu VPS 的本地 Anthropic Messages 网关。客户端在 Windows 上执行工具，VPS 上的 Claude Code 负责与模型服务通信。桌面程序提供托盘控制、API 密钥管理、日请求上限和 VPS 部署维护。
 
 [下载最新版](https://github.com/fredqin2006-X/ClauBridge/releases/latest) · [部署与构建](windows-gateway/README.md) · [维护与发版](docs/MAINTENANCE.md)
@@ -16,7 +20,7 @@ ClauBridge 是面向 Windows 和自管 Ubuntu VPS 的本地 Anthropic Messages �
 2. 在「连接设置」连接受信任的 Ubuntu 服务器，核对 SSH 主机指纹，在「部署模式」部署代理后端。进入远端工作账户完成 Claude Code 登录，再选择「接入网关」。
 3. 在「API 密钥」创建一枚本机密钥。为兼容客户端设置基础地址 `http://127.0.0.1:18643`，并填入这枚密钥。客户端自行附加 `/v1/messages`。
 
-`v1.1.0` 支持启动时自动连接已记住的管理服务器。“用量统计”直接查询转发目标上 Claude 订阅的 5 小时和 7 天窗口，不依赖 Safe Code 网关。删除本机密钥后仅保留匿名请求统计。[升级说明](windows-gateway/README.md#升级到-v110)
+`v1.1.2` 新增可选的思考强度上限，以及缓存读写和思考用量明细。「用量统计」可查看转发目标上 Claude 订阅的 5 小时和 7 天额度。压缩后续聊的修复需要同时更新 Windows 客户端和 VPS 后端。[升级说明](windows-gateway/README.md#升级到-v112)
 
 ## 与 Safe Code 的关系
 

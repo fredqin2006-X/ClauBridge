@@ -10,9 +10,10 @@ import threading
 import unittest
 from unittest.mock import Mock, patch
 
-from app import QApplication, HERE, Window, Qt, QPushButton, QLabel, stylesheet
+from app import QApplication, HERE, Window, Qt, QPushButton, QLabel, stylesheet, token_cells
 from engine import Connection, Engine, Handler, Meter, Server, VpsChannels, VpsLink
 import continuity
+import local
 import wire
 from store import Store
 
@@ -177,6 +178,26 @@ class DesktopTests(unittest.TestCase):
         self.assertEqual(codes.count(429), 7)
         self.assertEqual(self.store.admit(self.store.secret(1))[0], 200)
 
+    def test_optional_effort_cap(self):
+        self.assertIsNone(self.store.effort_cap())
+        self.store.set_effort_cap('medium')
+        self.assertEqual(Store(self.root).effort_cap(), 'medium')
+        with self.assertRaises(ValueError):
+            self.store.set_effort_cap('invalid')
+        for effort, expected in [('low', 'low'), ('medium', 'medium'), ('high', 'medium'),
+                                 ('xhigh', 'medium'), ('max', 'medium'), ('other', 'other'), (None, None)]:
+            request = dict(messages=[dict(content=wire.blocks('hello'))], model='original')
+            if effort:
+                request['output_config'] = dict(effort=effort)
+            local.limit_effort(request, self.store.effort_cap)
+            self.assertEqual(request.get('output_config', {}).get('effort'), expected)
+            self.assertEqual(request['model'], 'original')
+        request = dict(messages=[dict(content=[dict(type='tool_result')])], output_config=dict(effort='high'))
+        local.limit_effort(request, self.store.effort_cap)
+        self.assertEqual(request['output_config']['effort'], 'high')
+        self.store.set_effort_cap(None)
+        self.assertIsNone(Store(self.root).effort_cap())
+
     def test_compaction_proof_after_restart(self):
         key = continuity.digest('backend-key-session')
         cache = continuity.Sessions(self.store)
@@ -214,6 +235,47 @@ class DesktopTests(unittest.TestCase):
         self.assertTrue(target.getvalue().endswith(stream))
         self.assertEqual(meter.finish(), {'input_tokens': 5, 'output_tokens': 20})
         self.assertTrue(meter.done)
+
+    def test_cache_split_and_thinking_with_legacy_logs(self):
+        key = self.store.secret(1)
+        with self.store.db() as db:
+            db.execute('ALTER TABLE log DROP COLUMN cache_write')
+            db.execute('ALTER TABLE log DROP COLUMN thinking')
+            db.execute('INSERT INTO log VALUES(1,1,1,200,1,1,1,17)')
+        store = Store(self.root)
+        meter = Meter(BytesIO())
+        meter.write(b'Content-Type: text/event-stream\r\n\r\n')
+        meter.write(b'data: {"message":{"usage":{"cache_read_input_tokens":91,"cache_creation_input_tokens":5}}}\n\n')
+        meter.write(b'data: {"usage":{"output_tokens":20,"output_tokens_details":{"thinking_tokens":13}}}\n\n')
+        meter.write(b'data: {"type":"message_stop"}\n\n')
+        store.finish(store.admit(key)[1], 200, 123, meter.finish())
+        totals, _, recent = store.metrics(0, 3600)
+        self.assertEqual((totals['o'], totals['thinking'], totals['c']), (21, 13, 113))
+        self.assertEqual((totals['cache_read'], totals['cache_write']), (91, 5))
+        self.assertIsNone(recent[1]['cache_write'])
+        self.assertEqual(recent[0]['cache'], 96)
+        tips = token_cells(21, 13, 113, 5, 91)
+        self.assertIn('13', tips[0][2])
+        self.assertIn('旧版未区分 17', tips[1][2])
+
+    def test_bash_replay_after_restart(self):
+        key = continuity.digest('isolated')
+        turn = continuity.Sessions(self.store).turn(key)
+        user = dict(role='user', content=wire.blocks('task'))
+        turn.unwrap(dict(system=r' - Primary working directory: E:\private dir', messages=[user]))
+        turn.prefix([user])
+        call = dict(type='tool_use', id='fixture', name='Bash',
+                    input=dict(command='cd "/e/private dir" && echo sample'))
+        turn.completed('tool_use', '', [call])
+        self.assertNotIn('private dir', self.store.read_continuity(key))
+        restored = continuity.Sessions(Store(self.root)).turn(key)
+        replay = dict(call, input=dict(command='echo sample'))
+        history = [user, dict(role='assistant', content=[replay]), dict(role='user', content=wire.blocks('next'))]
+        expected = wire.advance(turn.last_input, 'assistant', [call])
+        self.assertEqual(restored.prefix(history), expected)
+        self.assertNotEqual(continuity.Sessions(self.store).turn(b'other').prefix(history), expected)
+        replay['id'] = 'another'
+        self.assertNotEqual(continuity.Sessions(self.store).turn(key).prefix(history), expected)
 
     def test_profile(self):
         profile = dict(kind='vps', key='synthetic-workspace-key-path', user='fake', snapshot='legacy.json')
@@ -275,6 +337,11 @@ class DesktopTests(unittest.TestCase):
         app.setQuitOnLastWindowClosed(False)
         app.setStyleSheet(stylesheet())
         window = Window(self.store)
+        self.assertIsNone(window.effort_cap.currentData())
+        window.effort_cap.setCurrentText('medium')
+        self.assertEqual(self.store.effort_cap(), 'medium')
+        window.effort_cap.setCurrentIndex(0)
+        self.assertIsNone(self.store.effort_cap())
         window.setAttribute(Qt.WA_DontShowOnScreen)
         window.resize(946, 655)
         window.show()

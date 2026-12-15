@@ -108,10 +108,15 @@ class Meter:
         self.done = False
 
     def update(self, obj):
-        for k, v in (obj.get('usage') or {}).items():
+        usage = obj.get('usage') or {}
+        for k, v in usage.items():
             if k in ('input_tokens', 'output_tokens', 'cache_creation_input_tokens', 'cache_read_input_tokens'):
                 if type(v) is int and 0 <= v < 2**40:
                     self.usage[k] = max(self.usage.get(k, 0), v)
+        details = usage.get('output_tokens_details')
+        thinking = details.get('thinking_tokens') if isinstance(details, dict) else None
+        if type(thinking) is int and 0 <= thinking < 2**40:
+            self.usage['thinking_tokens'] = max(self.usage.get('thinking_tokens', 0), thinking)
 
     def write(self, chunk):
         size = self.output.write(chunk)
@@ -334,6 +339,7 @@ def listen(link, store, busy, port=18643, *, sessions=None):
     with socketserver.ThreadingTCPServer(('127.0.0.1', 0), Tunnel) as tunnel, \
             Server(('127.0.0.1', port), Handler) as server:
         server.store, server.busy = store, busy
+        server.effort_cap = store.effort_cap
         if sessions is not None:
             server.sessions = sessions
         server.local_key = secrets.token_urlsafe(32)

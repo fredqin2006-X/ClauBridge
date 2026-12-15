@@ -6,6 +6,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO
 import json
 import re
+import secrets
 import select
 import socket
 import sys
@@ -18,6 +19,61 @@ import wire
 
 class BodyTooLarge(ValueError):
     pass
+
+
+def limit_effort(request, get_cap):
+    effort = (request.get('output_config') or {}).get('effort')
+    levels = ('low', 'medium', 'high', 'xhigh', 'max')
+    if not get_cap or effort not in levels or request['messages'][0]['content'][0]['type'] == 'tool_result':
+        return
+    cap = get_cap()
+    if cap in levels and levels.index(effort) > levels.index(cap):
+        request['output_config']['effort'] = cap
+
+
+def sdk_title(data):
+    """Match the SDK's naming envelope before projection strips its system prompt."""
+    if (data.get('tools') or 'tool_choice' in data or data.get('stop_sequences')
+            or not isinstance(data.get('model'), str) or not data['model']
+            or type(data.get('stream', False)) is not bool
+            or type(data.get('max_tokens')) is not int or data['max_tokens'] <= 0):
+        return None
+    messages = data.get('messages')
+    if not isinstance(messages, list) or not 1 <= len(messages) <= 2:
+        return None
+    if len(messages) == 2 and messages[0].get('role') != 'system':
+        return None
+    if messages[-1].get('role') != 'user':
+        return None
+    system = messages[0]['content'] if len(messages) == 2 else data.get('system')
+    if not isinstance(system, (str, list)):
+        return None
+    if not any(b.get('type') == 'text' and isinstance(b.get('text'), str)
+               and 'You are naming a coding session so the user can pick it out' in b['text']
+               and 'Return JSON with a single "title" field.' in b['text'] for b in wire.blocks(system)):
+        return None
+    output = (data.get('output_config') or {}).get('format')
+    if output is not None:
+        schema = output.get('schema') or {}
+        if (output.get('type') != 'json_schema' or schema.get('type') != 'object'
+                or schema.get('properties') != {'title': {'type': 'string'}} or schema.get('required') != ['title']):
+            return None
+    parts = wire.blocks(messages[-1]['content'])
+    if any(b.get('type') != 'text' for b in parts):
+        return None
+    text = ''.join(b['text'] for b in parts).replace('\r\n', '\n')
+    body, end, instruction = text.rpartition('\n</session>\n\n')
+    if not end or not body.startswith('<session>\n') or not instruction.startswith('Write the title in '):
+        return None
+    body, _ = wire.leading_reminders(body.removeprefix('<session>\n').strip())
+    body = body.strip()
+    if body.startswith('[System Instructions:'):
+        body = body.partition(']\n')[2]
+    body = re.sub(r'^\s*\[Current file: [^\n]*\]\s*', '', body)
+    title = ' '.join(''.join(c if c.isprintable() else ' ' for c in body).split())
+    if not title or wire.REVIEW_CREDENTIAL.search(title[:128]):
+        return 'New session'
+    return title if len(title) <= 64 else title[:63] + '\u2026'
 
 
 class LocalHandler(BaseHTTPRequestHandler):
@@ -38,6 +94,29 @@ class LocalHandler(BaseHTTPRequestHandler):
         kind = {401: 'authentication_error', 404: 'not_found_error',
                 400: 'invalid_request_error'}.get(status, 'api_error')
         self.reply(status, {'type': 'error', 'error': {'type': kind, 'message': message}})
+
+    def reply_title(self, data, title):
+        text = json.dumps({'title': title}, ensure_ascii=False)
+        message = dict(id='msg_' + secrets.token_hex(12), type='message', role='assistant',
+                       model=data['model'], content=[], stop_reason=None, stop_sequence=None,
+                       usage=dict(input_tokens=0, output_tokens=0))
+        if not data.get('stream'):
+            return self.reply(200, dict(message, content=[dict(type='text', text=text)], stop_reason='end_turn'))
+        self.send_response(200)
+        self.send_header('Content-Type', 'text/event-stream')
+        self.send_header('Cache-Control', 'no-store')
+        self.end_headers()
+
+        def send(kind, **fields):
+            payload = json.dumps(dict(type=kind, **fields))
+            self.wfile.write(f'event: {kind}\ndata: {payload}\n\n'.encode())
+
+        send('message_start', message=message)
+        send('content_block_start', index=0, content_block=dict(type='text', text=''))
+        send('content_block_delta', index=0, delta=dict(type='text_delta', text=text))
+        send('content_block_stop', index=0)
+        send('message_delta', delta=dict(stop_reason='end_turn', stop_sequence=None), usage=message['usage'])
+        send('message_stop')
 
     def watch_disconnect(self, upstream, finished):
         try:
@@ -118,6 +197,10 @@ class LocalHandler(BaseHTTPRequestHandler):
                 if not counting and not review and data.get('stop_sequences') == ['</block>']:
                     raise wire.InputError('Unsupported auto-review request format')
                 sid = None if counting else wire.session_id(self.headers, data)
+                if not counting and not review:
+                    title = sdk_title(data)
+                    if title is not None:
+                        return self.reply_title(data, title)
                 if not review and (sid or counting):
                     client = getattr(self, 'client_scope', b'')
                     key = continuity.digest(self.server.service_key + ':' + client.hex() + ':' + sid) if sid else None
@@ -127,12 +210,16 @@ class LocalHandler(BaseHTTPRequestHandler):
                 if counting:
                     from faithful_desktop import estimate_tokens
                     return self.reply(200, {'input_tokens': estimate_tokens(request)})
+                if not review:
+                    limit_effort(request, getattr(self.server, 'effort_cap', None))
                 if review:
                     if not sid:
                         raise ValueError('Session UUID required for review')
                     path = '/internal/auto-review'
                 elif sid:
                     headers[wire.SESSION] = sid
+                    if turn.restart and request['_prefix'] == turn.previous.summary.prefix:
+                        headers[wire.COMPACT_HEADER] = turn.restart
                 elif request['_prefix'] or request.get('tools'):
                     return self.error(400, 'Session UUID required for history or tools')
                 beta = 'context-1m-2025-08-07'

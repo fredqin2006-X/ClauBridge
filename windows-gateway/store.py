@@ -50,6 +50,12 @@ class Store:
                 CREATE TABLE IF NOT EXISTS continuity (scope BLOB PRIMARY KEY, proof BLOB NOT NULL);
             """)
             db.execute("BEGIN IMMEDIATE")
+            # Old logs only recorded combined cache tokens. Keep their split unknown.
+            columns = {r['name'] for r in db.execute('PRAGMA table_info(log)')}
+            if 'cache_write' not in columns:
+                db.execute('ALTER TABLE log ADD COLUMN cache_write INTEGER')
+            if 'thinking' not in columns:
+                db.execute('ALTER TABLE log ADD COLUMN thinking INTEGER')
             if db.execute("PRAGMA user_version").fetchone()[0] == 0:
                 # An empty key list after first use is intentional, even with a legacy client.key.
                 if not db.execute("SELECT 1 FROM keys").fetchone():
@@ -73,6 +79,17 @@ class Store:
             raise ValueError('Expected a VPS workspace profile')
         with self.db() as db:
             db.execute("INSERT OR REPLACE INTO config VALUES('ssh',?)", (seal(json.dumps(profile)),))
+
+    def effort_cap(self):
+        with self.db() as db:
+            row = db.execute("SELECT data FROM config WHERE name='effort-cap'").fetchone()
+        return row[0] if row and row[0] in ('low', 'medium', 'high') else None
+
+    def set_effort_cap(self, value):
+        if value not in (None, 'low', 'medium', 'high'):
+            raise ValueError('Unsupported effort limit')
+        with self.db() as db:
+            db.execute("INSERT OR REPLACE INTO config VALUES('effort-cap',?)", (value,))
 
     def read_continuity(self, scope):
         try:
@@ -169,15 +186,21 @@ class Store:
 
     def finish(self, ticket, code, elapsed, usage):
         if ticket:
+            written = usage.get('cache_creation_input_tokens', 0)
+            output = usage.get('output_tokens', 0)
+            thinking = usage.get('thinking_tokens')
             with self.db() as db:
-                db.execute("UPDATE log SET code=?,ms=?,input=?,output=?,cache=? WHERE id=?",
-                           (code, elapsed, usage.get('input_tokens', 0), usage.get('output_tokens', 0),
-                            usage.get('cache_read_input_tokens', 0) + usage.get('cache_creation_input_tokens', 0), ticket))
+                db.execute("UPDATE log SET code=?,ms=?,input=?,output=?,cache=?,cache_write=?,thinking=? WHERE id=?",
+                           (code, elapsed, usage.get('input_tokens', 0), output,
+                            usage.get('cache_read_input_tokens', 0) + written, written,
+                            thinking if thinking is not None and thinking <= output else None, ticket))
 
     def metrics(self, since, width):
         with self.db() as db:
             totals = db.execute("""SELECT count(*) n, coalesce(sum(code BETWEEN 200 AND 299),0) ok,
                                    coalesce(sum(input),0) i, coalesce(sum(output),0) o, coalesce(sum(cache),0) c,
+                                   coalesce(sum(cache-cache_write),0) cache_read, coalesce(sum(cache_write),0) cache_write,
+                                   sum(thinking) thinking,
                                    coalesce(avg(CASE WHEN code=200 THEN ms END),0) ms
                                    FROM log WHERE at>=?""", (since,)).fetchone()
             bars = db.execute("""SELECT cast((at-?)/? AS INTEGER),count(*),sum(code>=400)

@@ -1,4 +1,5 @@
 """Offline checks. Only the upstream fake CLI and loopback sockets are allowed."""
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 import gzip
 from http.client import HTTPConnection
@@ -30,6 +31,19 @@ STEER = ('The user sent a new message while you were working:\n'
          'Address the message above as you continue this turn.')
 COMPACT = ('CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.\n\n'
            'Your task is to create a detailed summary of the conversation so far in <summary>.')
+
+
+def title_request(description='修复项目索引', **options):
+    system = ['x-anthropic-billing-header: PRIVATE_BILLING', 'PRIVATE_CLIENT',
+              'You are naming a coding session so the user can pick it out of a long list of sessions.\n'
+              'Return JSON with a single "title" field. Capitalize the first letter of the title.']
+    schema = dict(type='object', properties={'title': {'type': 'string'}},
+                  required=['title'], additionalProperties=False)
+    task = f'<session>\n{description}\n</session>\n\nWrite the title in Chinese.'
+    return {**fixture['request']([dict(role='user', content=task)], tools=[],
+                                 system=[dict(type='text', text=s) for s in system],
+                                 output_config=dict(effort='medium', format=dict(type='json_schema', schema=schema))),
+            **options}
 
 
 SERIAL_CLI = fixture['FAKE_CLAUDE'].split("if 'USE_TOOL' in text and bridge:")[0] + r'''
@@ -105,6 +119,7 @@ class GatewayTests(unittest.TestCase):
             0, self.fake.manager, self.service_key, with_tools=tools, review=review))
         server = local.local_server(0, self.remote, self.client_key, self.service_key, with_tools=tools)
         server.vps = review is not None
+        self.sessions = server.sessions
         self.local = serve(self, server)
 
     def request(self, data=None, *, port=None, headers=None, path='/v1/messages'):
@@ -135,6 +150,123 @@ class GatewayTests(unittest.TestCase):
         with patch.object(self.fake.manager, 'catalog', return_value={'data': []}):
             auth = {'Authorization': 'Bearer ' + self.client_key}
             self.assertEqual(self.request(path='/v1/models', headers=auth), (200, {'data': []}))
+
+    def test_sdk_title_local_json_and_stream(self):
+        self.start(tools=True)
+        data = title_request('[System Instructions: PRIVATE_INSTRUCTIONS]\n\n修复项目索引')
+        status, reply = self.request(data)
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(reply['content'][0]['text']), {'title': '修复项目索引'})
+        self.assertEqual(reply['stop_reason'], 'end_turn')
+        self.assertEqual(sum(reply['usage'].values()), 0)
+        data['messages'].insert(0, dict(role='system', content=data.pop('system')))
+        data['messages'][1]['content'] = [dict(type='text', text=data['messages'][1]['content'])]
+        data.pop('output_config')
+        status, events = self.request(dict(data, stream=True, model='claude-haiku-5-5'))
+        self.assertEqual(status, 200)
+        self.assertEqual([e['type'] for e in events], ['message_start', 'content_block_start',
+                         'content_block_delta', 'content_block_stop', 'message_delta', 'message_stop'])
+        self.assertEqual(events[0]['message']['model'], 'claude-haiku-5-5')
+        self.assertEqual(json.loads(events[2]['delta']['text']), {'title': '修复项目索引'})
+        self.assertEqual(events[-2]['delta']['stop_reason'], 'end_turn')
+        self.assertNotIn('PRIVATE_', str(events))
+        self.assertFalse(self.received)
+        self.assertFalse(self.sessions.windows)
+        self.assertFalse(self.fake.argv_log())
+
+    def test_sdk_title_does_not_swallow_normal_messages(self):
+        self.start(tools=True)
+        title = title_request()
+        self.assertEqual(self.request(title, headers={})[0], 401)
+        self.assertEqual(self.request(dict(title, metadata={'user_id': {
+            'session_id': '97327a02-c113-4a1f-a304-9e8d73187699'}}))[0], 400)
+        self.assertIn('input_tokens', self.request(title, path='/v1/messages/count_tokens')[1])
+        self.assertFalse(self.received)
+        for changes in [dict(system='Please choose a title.'), dict(tools=fixture['TOOLS']),
+                        dict(messages=[dict(role='user', content='Explain <session> tags')]),
+                        dict(output_config={'format': {'type': 'json_schema', 'schema': {'type': 'array'}}})]:
+            with self.subTest(changes=changes):
+                before = len(self.received)
+                status, reply = self.request({**title, **changes})
+                self.assertEqual(status, 200)
+                self.assertIn('ECHO:', reply['content'][0]['text'])
+                self.assertEqual(len(self.received), before + 1)
+        self.assertNotIn('PRIVATE_', str(self.received))
+
+    def test_sdk_title_during_main_turn_and_resume(self):
+        self.start(tools=True)
+        entered, release = threading.Event(), threading.Event()
+        spawn = self.fake.backend._spawn
+
+        def hold(*args, **kwargs):
+            entered.set()
+            if not release.wait(8):
+                raise TimeoutError()
+            return spawn(*args, **kwargs)
+
+        main = fixture['request']()
+        with ThreadPoolExecutor(1) as pool, patch.object(self.fake.backend, '_spawn', hold):
+            active = pool.submit(self.request, main)
+            try:
+                self.assertTrue(entered.wait(3))
+                self.assertEqual(self.request(title_request(stream=True))[0], 200)
+                self.assertEqual(len(self.received), 1)
+                self.assertEqual(self.request(main)[0], 409)
+                self.assertFalse(active.done())
+            finally:
+                release.set()
+            status, reply = active.result()
+        self.assertEqual(status, 200)
+        windows = dict(self.sessions.windows)
+        self.assertEqual(self.request(title_request())[0], 200)
+        self.assertEqual(self.sessions.windows, windows)
+        follow = [*main['messages'], dict(role='assistant', content=reply['content']),
+                  dict(role='user', content='continue')]
+        self.assertEqual(self.request(fixture['request'](follow))[0], 200)
+        self.assertIn('--resume', self.fake.argv_log()[-1])
+        self.assertEqual(len(self.fake.argv_log()), 2)
+
+    def test_sdk_title_preserves_parked_tool(self):
+        self.start(tools=True)
+        data = fixture['request']([dict(role='user', content='USE_TOOL')], tools=fixture['TOOLS'])
+        status, reply = self.request(data)
+        self.assertEqual(status, 200)
+        self.assertEqual(self.request(title_request())[0], 200)
+        self.assertEqual(len(self.received), 1)
+        result = dict(type='tool_result', tool_use_id=reply['content'][0]['id'], content='12:00')
+        data['messages'] += [dict(role='assistant', content=reply['content']), dict(role='user', content=[result])]
+        status, final = self.request(data)
+        self.assertEqual(status, 200)
+        self.assertIn('TOOL_DONE:12:00', str(final))
+        self.assertEqual(len(self.fake.argv_log()), 1)
+
+    def test_sdk_title_first_never_reserves_main_session(self):
+        self.start(tools=True)
+        entered, release = threading.Event(), threading.Event()
+        reply_title = local.LocalHandler.reply_title
+
+        def delayed(*args):
+            entered.set()
+            release.wait(8)
+            return reply_title(*args)
+
+        with ThreadPoolExecutor(1) as pool, patch.object(local.LocalHandler, 'reply_title', delayed):
+            pending = pool.submit(self.request, title_request(stream=True))
+            try:
+                self.assertTrue(entered.wait(3))
+                status, reply = self.request(fixture['request']())
+                self.assertEqual(status, 200)
+                self.assertFalse(pending.done())
+                self.assertEqual(len(self.received), 1)
+                windows = dict(self.sessions.windows)
+            finally:
+                release.set()
+            self.assertEqual(pending.result()[0], 200)
+        self.assertEqual(self.sessions.windows, windows)
+        follow = [dict(role='user', content='hello'), dict(role='assistant', content=reply['content']),
+                  dict(role='user', content='after delayed title')]
+        self.assertEqual(self.request(fixture['request'](follow))[0], 200)
+        self.assertIn('--resume', self.fake.argv_log()[-1])
 
     def test_auto_review_is_separate_and_authenticated(self):
         calls = []
@@ -497,6 +629,105 @@ class GatewayTests(unittest.TestCase):
                                                     'input': {'file_path': 'test', **kwargs}}])
         self.assertEqual(digest(), digest(replace_all=False))
         self.assertNotEqual(digest(), digest(replace_all=True))
+
+    def check_bash_replay(self, stream):
+        args = {'command': 'cd /e/fixture && printf "%s" "$w"', 'description': 'fixture'}
+        source = fixture['FAKE_CLAUDE'].replace(repr(json.dumps({'tz': 'UTC'})), repr(json.dumps(args)))
+        source = source.replace(repr({'tz': 'UTC'}), repr(args))
+        source = source.replace("'TOOL_DONE:' + result_text",
+                                "('ERROR:' if reply['result'].get('isError') else 'OK:') + result_text")
+        Path(self.fake.wrapper).with_name('fake_claude.py').write_text(source, encoding='utf-8')
+        self.start(tools=True)
+        data = fixture['request']([dict(role='system', content=r' - Primary working directory: E:\fixture'),
+                                   dict(role='user', content='USE_TOOL')],
+                                  tools=[{**fixture['TOOLS'][0], 'name': 'Bash'}])
+        status, first = self.request(dict(data, stream=stream))
+        self.assertEqual(status, 200)
+        if stream:
+            call = next(e['content_block'] for e in first if e['type'] == 'content_block_start')
+            call['input'] = json.loads(''.join(e['delta']['partial_json'] for e in first
+                                                if e['type'] == 'content_block_delta'))
+        else:
+            call, = first['content']
+        self.assertEqual(call['input'], args)
+        call['input']['command'] = 'printf "%s" "$w"'
+        result = dict(type='tool_result', tool_use_id=call['id'], is_error=True,
+                      content='<tool_use_error>Not run: invalid path</tool_use_error>')
+        data['messages'] += [dict(role='assistant', content=[call]), dict(role='user', content=[result])]
+        for change in (dict(command='other'), dict(command='cd /e/wrong && printf "%s" "$w"'),
+                       dict(description='altered')):
+            bad = dict(call, input={**call['input'], **change})
+            changed = [*data['messages'][:-2], dict(role='assistant', content=[bad]), data['messages'][-1]]
+            self.assertEqual(self.request(dict(data, messages=changed))[0], 409)
+        self.assertEqual(self.request(data, headers={**self.client, wire.AGENT: 'different'})[0], 409)
+        status, reply = self.request(data)
+        self.assertEqual(status, 200, reply)
+        self.assertIn('ERROR:<tool_use_error>', str(reply))
+        self.assertNotIn('fixture &&', str(self.sessions.windows))
+        data['messages'] += [dict(role='assistant', content=reply['content']), dict(role='user', content='continue')]
+        self.assertEqual(self.request(data)[0], 200)
+        self.assertIn('--resume', self.fake.argv_log()[-1])
+
+    def test_bash_cwd_error_stream(self):
+        self.check_bash_replay(True)
+
+    def test_bash_cwd_error_json(self):
+        self.check_bash_replay(False)
+
+    def test_bash_cwd_proof_requires_matching_directory(self):
+        call = dict(type='tool_use', id='abc', name='Bash', input=dict(command='cd /e/other && echo hello'))
+        self.assertEqual(continuity.replay_block(call, '/e/fixture'), call)
+        self.assertEqual(continuity.replay_block(call, None), call)
+        self.assertEqual(continuity.replay_block(dict(call, name='Other'), '/e/other')['input'], call['input'])
+
+    def test_bash_stream_proof_requires_complete_blocks(self):
+        start = dict(type='message_start')
+        call = dict(type='tool_use', id='id', name='Bash', input={})
+        begin = dict(type='content_block_start', index=0, content_block=call)
+        part = dict(type='content_block_delta', index=0, delta=dict(
+            type='input_json_delta', partial_json='{"command":"cd /e/fixture && echo ok"}'))
+        end = dict(type='content_block_stop', index=0)
+        finish = [dict(type='message_delta', delta=dict(stop_reason='tool_use')), dict(type='message_stop')]
+        for events in ([part, end], [begin, part], [begin, part, dict(end, index=2)],
+                       [begin, begin, part, end], [begin, part, end]):
+            sessions = continuity.Sessions()
+            turn = sessions.turn('key')
+            turn.cwd = '/e/fixture'
+            turn.prefix([dict(role='user', content=wire.blocks('test'))])
+            record = continuity.Response(turn, True)
+            for event in [start, *events, *finish]:
+                record.receive(b'data: ' + json.dumps(event).encode() + b'\n\n')
+            record.finish()
+            self.assertEqual(bool(sessions.turn('key').previous.aliases), events == [begin, part, end])
+
+    def test_large_output_hints_are_idempotent(self):
+        tools = [dict(fixture['TOOLS'][0], name=name, description='keep') for name in ['Bash', 'Read', 'Other']]
+        data = fixture['request'](tools=tools, output_config={'effort': 'high'})
+        projected = wire.project(data, True)
+        self.assertEqual(wire.project(projected, True), projected)
+        self.assertEqual(projected['output_config'], data['output_config'])
+        self.assertEqual(projected['model'], data['model'])
+        self.assertIn('scope large outputs', projected['tools'][0]['description'])
+        self.assertIn('offset and limit', projected['tools'][1]['description'])
+        self.assertEqual(projected['tools'][2]['description'], 'keep')
+
+    def test_sdk_file_path_guidance_does_not_require_vps_paths(self):
+        for name, description in wire.SDK_PATH_DESCRIPTIONS.items():
+            with self.subTest(tool=name):
+                field = dict(type='string', description=description)
+                schema = dict(type='object', properties={'file_path': field}, required=['file_path'])
+                tool = dict(name=name, description='- `file_path` must be an absolute path.' if name == 'Read'
+                            else 'Only use this tool when permitted.', input_schema=schema)
+                data = fixture['request'](tools=[tool])
+                projected = wire.project(data, True)
+                self.assertEqual(wire.project(projected, True), projected)
+                changed = projected['tools'][0]
+                self.assertNotIn('must be an absolute path', changed['description'])
+                self.assertIn('project-relative', changed['input_schema']['properties']['file_path']['description'])
+                self.assertEqual(changed['input_schema']['required'], ['file_path'])
+                self.assertEqual(field['description'], description)
+                field['description'] = 'A custom file path including spaces'
+                self.assertEqual(wire.project(data, True)['tools'][0]['input_schema'], schema)
 
     def test_native_tool_results(self):
         data = fixture['request']([
@@ -1037,7 +1268,84 @@ class GatewayTests(unittest.TestCase):
         messages.extend([dict(role='assistant', content=reply['content']), dict(role='user', content='next')])
         self.assertEqual(self.request(data)[0], 200)
         self.assertEqual(len(self.fake.argv_log()), 4)
-        self.assertTrue(all('--resume' in args for args in self.fake.argv_log()[1:]))
+        self.assertEqual(['--resume' in args for args in self.fake.argv_log()],
+                         [False, True, auto, True])
+
+    def test_verified_summary_restarts_once_with_matching_rules(self):
+        fake = fixture['FAKE_CLAUDE'].replace("'ECHO:' + text",
+            "('<summary>verified text</summary>' if '<summary>' in text else 'ECHO:' + text)")
+        Path(self.fake.wrapper).with_name('fake_claude.py').write_text(fake, encoding='utf-8')
+        self.start(tools=True)
+        rules = ('<system-reminder>Codebase and user instructions are shown below.\n'
+                 'Contents of C:/demo/CLAUDE.md (project instructions):\nSAMPLE_RULE\n</system-reminder>')
+        data = fixture['request']([dict(role='user', content=rules + 'first')])
+        status, reply = self.request(data)
+        self.assertEqual(status, 200)
+        data['messages'] += [dict(role='assistant', content=reply['content']), dict(role='user', content=COMPACT)]
+        status, reply = self.request(data)
+        self.assertEqual(status, 200)
+        self.assertNotIn('_compact_summary', reply)
+        self.assertEqual(self.request(data), (status, reply))
+        wrapper = ('This session is being continued from a previous conversation that ran out of context.\n\n'
+                   'Summary:\nverified text\nContinue.')
+        data['messages'] = [dict(role='user', content=wire.blocks(rules + wrapper) + wire.blocks('new input'))]
+        status, answer = self.request(data)
+        self.assertEqual(status, 200, answer)
+        text = answer['content'][0]['text']
+        for expected in ('verified text', 'SAMPLE_RULE', 'new input'):
+            self.assertEqual(text.count(expected), 1)
+        self.assertNotIn('first', text)
+        self.assertNotIn('--resume', self.fake.argv_log()[-1])
+        self.assertEqual(self.request(data), (200, answer))
+        self.assertEqual(len(self.fake.argv_log()), 3)
+        data['messages'] += [dict(role='assistant', content=answer['content']), dict(role='user', content='again')]
+        self.assertEqual(self.request(data)[0], 200)
+        self.assertIn('--resume', self.fake.argv_log()[-1])
+
+    def test_compaction_keeps_native_history_if_rules_disappear(self):
+        sessions = continuity.Sessions()
+        turn = sessions.turn('client')
+        turn.rules = 'original-rules-digest'
+        turn.prefix([dict(role='user', content=wire.blocks(COMPACT))])
+        turn.completed('end_turn', '<summary>verified text</summary>')
+        wrapper = ('This session is being continued from a previous conversation that ran out of context.\n\n'
+                   'Summary:\nverified text\nContinue.')
+        follow = sessions.turn('client')
+        follow.unwrap(fixture['request']([dict(role='user', content=wire.blocks(wrapper) + wire.blocks('next'))]))
+        self.assertIsNone(follow.restart)
+
+    def test_single_wrapper_compaction_verifies_server_and_keeps_tool_chain(self):
+        fake = fixture['FAKE_CLAUDE'].replace("'ECHO:' + text",
+            "('<summary>checkpoint</summary>' if '<summary>' in text else 'ECHO:' + text)")
+        Path(self.fake.wrapper).with_name('fake_claude.py').write_text(fake, encoding='utf-8')
+        self.start(tools=True)
+        data = fixture['request'](tools=fixture['TOOLS'])
+        status, first = self.request(data)
+        self.assertEqual(status, 200)
+        data['messages'] += [dict(role='assistant', content=first['content']), dict(role='user', content=COMPACT)]
+        self.assertEqual(self.request(data)[0], 200)
+        summary = next(iter(self.sessions.windows.values())).summary
+        wrapper = ('This session is being continued from a previous conversation that ran out of context.\n\n'
+                   'Summary:\ncheckpoint\nContinue the conversation from where it left off. USE_TOOL')
+        data['messages'] = [dict(role='user', content=wrapper),
+                            dict(role='system', content='Windows environment metadata')]
+        direct = wire.project(fixture['request'](tools=fixture['TOOLS']), with_tools=True)
+        direct['_prefix'] = summary.prefix
+        headers = {**self.service, wire.SESSION: fixture['SID'], wire.COMPACT_HEADER: '0' * 64}
+        self.assertEqual(self.request(direct, port=self.remote, headers=headers)[0], 409)
+        self.assertEqual(len(self.fake.argv_log()), 2)
+        status, answer = self.request(data)
+        self.assertEqual(status, 200, answer)
+        self.assertNotIn('--resume', self.fake.argv_log()[-1])
+        self.assertEqual(answer['stop_reason'], 'tool_use')
+        result = dict(type='tool_result', tool_use_id=answer['content'][0]['id'], content='done')
+        data['messages'] += [dict(role='assistant', content=answer['content']), dict(role='user', content=[result])]
+        status, reply = self.request(data)
+        self.assertEqual(status, 200, reply)
+        self.assertNotIn(wire.COMPACT_HEADER, self.received[-1][0])
+        data['messages'] += [dict(role='assistant', content=reply['content']), dict(role='user', content='next')]
+        self.assertEqual(self.request(data)[0], 200)
+        self.assertIn('--resume', self.fake.argv_log()[-1])
 
     def test_auto_compaction_retained_reply(self):
         self.check_compaction(True)

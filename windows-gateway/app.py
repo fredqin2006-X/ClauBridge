@@ -8,7 +8,7 @@ from PySide6.QtCore import (Qt, QTimer, QSize, QPoint, QPointF, QRect, QRectF, Q
     QVariantAnimation, Signal)
 from PySide6.QtGui import (QColor, QFont, QIcon, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap)
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
-from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QDialog,
+from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QComboBox, QDialog,
     QFrame, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMainWindow, QMenu,
     QMessageBox, QProgressBar, QPushButton, QSizePolicy, QSpinBox, QStackedWidget, QSystemTrayIcon,
     QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget, QToolTip)
@@ -75,10 +75,12 @@ def table(headers, stretch=0, height=37):
     return obj
 
 
-def cell(obj, i, j, value, color=None):
+def cell(obj, i, j, value, color=None, tooltip=None):
     it = QTableWidgetItem(str(value))
     if color:
         it.setForeground(QColor(color))
+    if tooltip:
+        it.setToolTip(tooltip)
     obj.setItem(i, j, it)
 
 
@@ -109,15 +111,27 @@ class batched:
 
 
 def fill(obj, rows):
-    """Replace table contents only when they changed. rows: [[(text, color), ...], ...]."""
+    """Replace table contents only when they changed. Cells hold text, color and optional tooltip."""
     if getattr(obj, '_rows', None) == rows:
         return
     obj._rows = rows
     with batched(obj):
         obj.setRowCount(len(rows))
         for i, values in enumerate(rows):
-            for j, (value, color) in enumerate(values):
-                cell(obj, i, j, value, color)
+            for j, values_for_cell in enumerate(values):
+                cell(obj, i, j, *values_for_cell)
+
+
+def token_cells(output, thinking, cache, written, read=None):
+    if written is None:
+        read = written = 0
+    elif read is None:
+        read = cache - written
+    split = f'缓存读取 {read:,}\n缓存写入 {written:,}'
+    if cache > read + written:
+        split += f'\n旧版未区分 {cache - read - written:,}'
+    detail = f'已报告的思考 Token（含在输出内） {thinking:,}' if thinking is not None else '未报告思考 Token'
+    return [(f'{output:,}', None, detail), (f'{cache:,}', None, split)]
 
 
 class Pages(QStackedWidget):
@@ -480,7 +494,7 @@ class Window(QMainWindow):
         body.addWidget(quota_frame, 2)
         layout.addLayout(body, 4)
         table_frame, tbody = card(gap=8, margin=10)
-        row(tbody, label('网关用量', 'section'), None, label('本机时间 · 缓存单列', 'small'))
+        row(tbody, label('网关用量', 'section'), None, label('本机时间 · 缓存读写合计', 'small'))
         self.usage_table = table(['统计窗口', '请求', '成功', '输入', '输出', '缓存 Token', '平均耗时'], height=34)
         self.usage_table.setMinimumHeight(150)
         tbody.addWidget(self.usage_table, 1)
@@ -522,6 +536,15 @@ class Window(QMainWindow):
         current, top = card(gap=10, margin=16)
         row(top, label('网关转发目标', 'section'), None, self.target)
         top.addWidget(label('在维护模式的“忠实代理 → 接入网关”中切换。管理连接不改变转发目标。', 'small', True))
+        self.effort_cap = QComboBox()
+        self.effort_cap.addItem('跟随客户端', None)
+        for name in ('low', 'medium', 'high'):
+            self.effort_cap.addItem(name, name)
+        self.effort_cap.setCurrentIndex(max(0, self.effort_cap.findData(self.store.effort_cap())))
+        self.effort_cap.setToolTip('对所有本机密钥生效。只降低明确指定且超过上限的思考强度，已运行的工具链不受影响。')
+        self.effort_cap.currentIndexChanged.connect(
+            lambda _: self.store.set_effort_cap(self.effort_cap.currentData()))
+        row(top, label('思考强度上限', 'value'), None, self.effort_cap)
         top.addStretch()
         row(top, button('部署模式', 'list-checks', lambda: self.select(5), 'soft'),
             button('维护模式', 'wrench', lambda: self.select(6), 'soft'), None)
@@ -726,8 +749,9 @@ class Window(QMainWindow):
         for period, since in [('今天', midnight()), ('近 5 小时', time.time()-18000),
                               ('近 7 天', time.time()-604800)]:
             t = self.store.metrics(since, 3600)[0]
-            rows.append([(value, None) for value in [period, t['n'], t['ok'], f"{t['i']:,}", f"{t['o']:,}",
-                                                      f"{t['c']:,}", f"{t['ms']/1000:.2f} s"]])
+            rows.append([(period, None), (t['n'], None), (t['ok'], None), (f"{t['i']:,}", None),
+                         *token_cells(t['o'], t['thinking'], t['c'], t['cache_write'], t['cache_read']),
+                         (f"{t['ms']/1000:.2f} s", None)])
         fill(self.usage_table, rows)
         keys = [k for k in self.store.keys() if k['enabled']]
         self.budgets.setText('   ·   '.join(f'{k["name"]}  {k["used"]} / {k["daily"] or "不限"}'
@@ -786,9 +810,10 @@ class Window(QMainWindow):
         rows = []
         for r in recent:
             code = r['code']
-            values = [when(r['at'], '%m-%d %H:%M:%S'), r['name'], code or '处理中',
-                      r['input'], r['output'], r['cache'], f"{r['ms']/1000:.2f} s"]
-            rows.append([(v, (GREEN if code == 200 else RED) if j == 2 else None) for j, v in enumerate(values)])
+            rows.append([(when(r['at'], '%m-%d %H:%M:%S'), None), (r['name'], None),
+                         (code or '处理中', GREEN if code == 200 else RED), (r['input'], None),
+                         *token_cells(r['output'], r['thinking'], r['cache'], r['cache_write']),
+                         (f"{r['ms']/1000:.2f} s", None)])
         fill(obj, rows)
 
     def update_server(self, stats):
